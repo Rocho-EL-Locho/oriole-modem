@@ -1,0 +1,5 @@
+# Pixel 6: The hands-free profile belongs to oriole-headset, speech does not run through PulseAudio. Music (A2DP) stays here.
+.nofail
+unload-module module-bluetooth-discover
+load-module module-bluetooth-discover enable_native_hsp_hs=no enable_native_hfp_hf=no
+.fail

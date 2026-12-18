@@ -1,0 +1,778 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""oriole-headset: phone calls over a Bluetooth headset and hands-free kit (HFP, Audio Gateway role), as root.
+
+As on Android the audio does not run through Linux. The headset talks to this service with the AT commands of the hands-free
+profile; for the audio a voice connection (SCO) with data path "PCM" is created: The Bluetooth chip converts (CVSD or mSBC) and
+exchanges the speech with the AoC over lines of its own. Its side is switched by oriole-call-audio. Model: AOSP packages/modules/Bluetooth
+(bta_ag_cmd.cc, bta_ag_sco.cc, btif_hf.cc, esco_parameters.cc, HeadsetStateMachine).
+
+Calls and network come from ModemManager (oriole-modem). Interface for oriole-call-audio: org.oriole.Headset
+  Audio(on) -> (sample rate, noise suppression at the phone), Volume(by), State() -> (connected, name)
+  Signals: Connected(present, name), AudioLost(), AudioRequested(), Volume(level, max)
+PulseAudio must not register the profile itself (oriole-headset.pa), music (A2DP) stays there.
+
+Deliberately different from Android: no LC3 ("SWB", the Bluetooth part of the kernel cannot do it), no ringtone transfer, no call
+swapping, no voice control. If an old headset opens the voice connection itself, it is rejected.
+"""
+import re
+import signal
+import socket
+import struct
+import sys
+
+MM, MM_PATH = "org.freedesktop.ModemManager1", "/org/freedesktop/ModemManager1"
+BLUEZ = "org.bluez"
+NAME, PATH, PROFILE_PATH = "org.oriole.Headset", "/org/oriole/Headset", "/org/oriole/Headset/Profile"
+HFP_AG = "0000111f-0000-1000-8000-00805f9b34fb"
+OM, PROPS = "org.freedesktop.DBus.ObjectManager", "org.freedesktop.DBus.Properties"
+XML = """<node><interface name="org.oriole.Headset">
+  <method name="Audio"><arg type="b" direction="in"/><arg type="u" direction="out"/><arg type="b" direction="out"/></method>
+  <method name="Volume"><arg type="i" direction="in"/></method>
+  <method name="State"><arg type="b" direction="out"/><arg type="s" direction="out"/></method>
+  <signal name="Connected"><arg type="b"/><arg type="s"/></signal>
+  <signal name="AudioLost"/><signal name="AudioRequested"/>
+  <signal name="Volume"><arg type="u"/><arg type="u"/></signal>
+</interface><interface name="org.bluez.Profile1">
+  <method name="Release"/>
+  <method name="NewConnection"><arg type="o" direction="in"/><arg type="h" direction="in"/><arg type="a{sv}" direction="in"/></method>
+  <method name="RequestDisconnection"><arg type="o" direction="in"/></method>
+</interface></node>"""
+
+# Features like Android's DEFAULT_BTIF_HF_FEATURES without call swapping and voice control: echo cancellation, reject, call list,
+# extended errors, codec negotiation, indicators of the headset, eSCO S4
+FEATURES = 0x002 | 0x020 | 0x040 | 0x100 | 0x200 | 0x400 | 0x800
+FEATURES_SDP, SDP_WBS = 0x02 | 0x20, 0x20       # other bits in the service directory: echo cancellation, wideband
+HF_CODECS = 0x80                                # feature of the headset: codec negotiation
+CVSD, MSBC = 1, 2
+RATE = {CVSD: 8000, MSBC: 16000}
+KERNEL_CODEC = {CVSD: 2, MSBC: 5}               # BT_CODEC_CVSD, BT_CODEC_MSBC
+NEGOTIATE, RING, SETUP = 3000, 5000, 15000        # ms
+CIND = '("call",(0,1)),("callsetup",(0-3)),("service",(0-1)),("signal",(0-5)),("roam",(0,1)),("battchg",(0-5)),("callheld",(0-2))'
+# MMCallState
+DIALING, ALERTING, RINGING, ACTIVE, HELD, WAITING = 1, 2, 3, 4, 5, 6
+
+
+def log(*t):
+    print(*t, flush=True)
+
+
+class Phone:
+    """Calls and network as the headset sees them. Calls: {id: [slot, incoming, state, number]}"""
+
+    def __init__(self):
+        self.calls, self.last, self.name, self.own = {}, "", "", ""
+        self.service, self.bars, self.roaming = 0, 0, 0
+
+    def call(self, k, state, incoming=None, number=None):
+        if state == 7:
+            self.calls.pop(k, None)
+            return
+        # remember state 0 too (created, not yet dialed): number and direction come only once
+        if k not in self.calls:
+            used = {a[0] for a in self.calls.values()}
+            self.calls[k] = [min(set(range(1, len(used) + 2)) - used), False, state, ""]
+        a = self.calls[k]
+        a[2] = state or a[2]
+        if incoming is not None:
+            a[1] = incoming
+        if number:
+            a[3] = number
+        if not a[1] and a[3]:
+            self.last = a[3]
+
+    def with_state(self, *states):
+        return [k for k, a in self.calls.items() if a[2] in states]
+
+    def battery(self):
+        try:
+            with open("/sys/class/power_supply/max170xx_battery/capacity") as f:
+                return min(max(int(f.read()), 0), 100) * 5 // 100
+        except (OSError, ValueError):
+            return 5
+
+    def indicators(self):
+        """Values in the order of CIND"""
+        setup = 1 if self.with_state(RINGING, WAITING) else 2 if self.with_state(DIALING) else 3 if self.with_state(ALERTING) else 0
+        held = (1 if self.with_state(ACTIVE) else 2) if self.with_state(HELD) else 0
+        return [int(bool(self.with_state(ACTIVE, HELD))), setup, self.service, self.bars, self.roaming, self.battery(), held]
+
+    # requested by the headset; dial and answer call done(ok)
+    def answer(self, done):
+        done(False)
+
+    def hang_up(self, ids):
+        pass
+
+    def dial(self, number, done):
+        done(False)
+
+    def dtmf(self, digit):
+        pass
+
+
+def number_type(n):
+    return 145 if n.startswith("+") else 129
+
+
+class HandsFree:
+    """The AT commands of a headset. send(text) goes to the headset, event(name, *values) to the service"""
+
+    def __init__(self, phone, send, event, timer, timer_cancel, sdp=None):
+        self.t, self.raw, self.event, self.timer, self.timer_cancel, self.sdp = phone, send, event, timer, timer_cancel, sdp
+        self.rest, self.hf, self.codecs = "", 0, {CVSD}
+        self.ready = self.clip = self.ccwa = self.cme = self.closed = False
+        self.nrec, self.volume = True, 15
+        self.reported, self.wanted = None, [True] * 7          # AT+BIA
+        self.negotiation = self.negotiation_timer = self.ring_timer = None
+
+    def send(self, *lines):
+        for z in lines:
+            self.raw("\r\n" + z + "\r\n")
+
+    def error(self, nr=4):                                      # 4: operation not supported
+        self.send("+CME ERROR: %d" % nr if self.cme else "ERROR")
+
+    def finish(self, ok, nr=0):                                 # 0: failure of the phone
+        self.send("OK") if ok else self.error(nr)
+
+    def receive(self, data):
+        self.rest += data.decode("ascii", "replace")
+        if len(self.rest) > 4096:
+            self.rest = ""
+        while "\r" in self.rest:
+            z, self.rest = self.rest.split("\r", 1)
+            z = z.strip()
+            if z and not self.closed:
+                self.line(z)
+
+    def line(self, z):
+        if not z[:2].upper() == "AT":
+            return self.error()
+        b = z[2:].strip()
+        if b[:1] in "Dd" and b:
+            return self.dial(b[1:].rstrip(";").strip())
+        m = re.fullmatch(r"\+?([A-Za-z]+)(=\?|\?|=.*)?", b)
+        f = getattr(self, "at_" + m.group(1).lower(), None) if m else None
+        if not f:
+            return self.error()
+        how = m.group(2) or ""
+        value = how[1:] if how[:1] == "=" and how != "=?" else None
+        try:
+            f(how[:2] if value is None else "=", value)
+        except (ValueError, TypeError, AttributeError):         # value missing or not a number
+            self.error(25)                                      # invalid characters
+
+    # --- Connection setup
+    def at_brsf(self, _w, value):
+        self.hf = int(value)
+        self.send("+BRSF: %d" % FEATURES, "OK")
+
+    def at_bac(self, _w, value):
+        self.codecs = {int(c) for c in value.split(",")} | {CVSD}
+        self.send("OK")
+
+    def at_cind(self, how, _value):
+        if how == "=?":
+            self.send("+CIND: " + CIND, "OK")
+        else:
+            self.reported = self.t.indicators()
+            self.send("+CIND: " + ",".join(map(str, self.reported)), "OK")
+
+    def at_cmer(self, _w, value):
+        on = value.replace(" ", "").split(",")
+        self.send("OK")
+        if on[0] == "3" and on[-1] == "1" and not self.ready:
+            self.ready = True
+            if self.reported is None:
+                self.reported = self.t.indicators()
+            self.event("ready")
+            self.notify()
+
+    def at_chld(self, how, value):
+        if how == "=?":
+            return self.send("+CHLD: (0,1)", "OK")
+        if value == "0":
+            self.t.hang_up(self.t.with_state(RINGING, WAITING) or self.t.with_state(HELD))
+        elif value == "1":
+            self.t.hang_up(self.t.with_state(ACTIVE))
+            if self.t.with_state(RINGING, WAITING):
+                return self.t.answer(self.finish)
+        else:
+            return self.error()
+        self.send("OK")
+
+    def at_bind(self, how, value):                              # 1 driving safety, 2 battery of the headset
+        if how == "=?":
+            self.send("+BIND: (1,2)")
+        elif value is None:
+            self.send("+BIND: 1,1", "+BIND: 2,1")
+        self.send("OK")
+
+    def at_bia(self, _w, value):
+        for i, v in enumerate(value.split(",")[:7]):
+            if v.strip() and i not in (0, 1, 6):                # call indicators cannot be switched off
+                self.wanted[i] = v.strip() == "1"
+        self.send("OK")
+
+    def switch(field):
+        def f(self, _w, value):
+            setattr(self, field, int(value) == 1)
+            self.send("OK")
+        return f
+    at_clip, at_ccwa, at_cmee = switch("clip"), switch("ccwa"), switch("cme")
+
+    def at_nrec(self, _w, value):
+        """0: the headset suppresses echo and noise itself"""
+        self.nrec = int(value) != 0
+        self.send("OK")
+
+    def ack_only(self, _w, _value):
+        self.send("OK")
+    at_biev = at_vgm = ack_only
+
+    # --- Information
+    def at_cops(self, how, _value):
+        if how == "?":
+            self.send('+COPS: 0,0,"%s"' % self.t.name[:16] if self.t.name else "+COPS: 0")
+        self.send("OK")
+
+    def at_cnum(self, *_):
+        if self.t.own:
+            self.send('+CNUM: ,"%s",%d,,4' % (self.t.own, number_type(self.t.own)))
+        self.send("OK")
+
+    def at_clcc(self, *_):
+        status = {ACTIVE: 0, HELD: 1, DIALING: 2, ALERTING: 3, RINGING: 4, WAITING: 5}
+        for slot, incoming, state, number in sorted(self.t.calls.values()):
+            if state in status:
+                self.send("+CLCC: %d,%d,%d,0,0" % (slot, incoming, status[state]) +
+                          (',"%s",%d' % (number, number_type(number)) if number else ""))
+        self.send("OK")
+
+    # --- Calls
+    def at_a(self, *_):
+        if not self.t.with_state(RINGING, WAITING):
+            return self.error(3)                                # 3: not allowed
+        self.t.answer(self.finish)
+
+    def at_chup(self, *_):
+        self.t.hang_up(self.t.with_state(ACTIVE, DIALING, ALERTING) or self.t.with_state(RINGING, WAITING, HELD))
+        self.send("OK")
+
+    def dial(self, n):
+        n = re.sub(r"[\s().-]", "", n)
+        if not re.fullmatch(r"\+?[0-9*#]{1,40}", n):            # also ">1" (speed dial)
+            return self.error(21)                               # 21: invalid index
+        self.t.dial(n, self.finish)
+
+    def at_bldn(self, *_):
+        self.dial(self.t.last) if self.t.last else self.error(22)       # 22: not found
+
+    def at_vts(self, _w, value):
+        if value.upper() not in tuple("0123456789*#ABCD"):
+            return self.error()
+        self.t.dtmf(value.upper())
+        self.send("OK")
+
+    def at_vgs(self, _w, value):
+        self.volume = min(max(int(value), 0), 15)
+        self.send("OK")
+        self.event("volume", self.volume)
+
+    def step(self, by):
+        n = min(max(self.volume + by, 0), 15)
+        if n != self.volume:
+            self.volume = n
+            self.send("+VGS: %d" % n)
+        self.event("volume", n)
+
+    def notify(self):
+        """Send changed indicators, make it ring"""
+        if not self.ready:
+            return
+        new = self.t.indicators()
+        for i, (a, b) in enumerate(zip(self.reported, new)):
+            if a != b and self.wanted[i]:
+                self.send("+CIEV: %d,%d" % (i + 1, b))
+                if i == 1 and self.ccwa and self.t.with_state(WAITING):
+                    n = self.t.calls[self.t.with_state(WAITING)[0]][3]
+                    self.send('+CCWA: "%s",%d' % (n, number_type(n)))
+        self.reported = new
+        ringing = bool(self.t.with_state(RINGING))
+        if ringing and not self.ring_timer:
+            self.ring()
+        elif not ringing and self.ring_timer:
+            self.timer_cancel(self.ring_timer)
+            self.ring_timer = None
+
+    def ring(self):
+        self.ring_timer = None
+        k = self.t.with_state(RINGING)
+        if not k:
+            return
+        self.ring_timer = self.timer(RING, self.ring)
+        n = self.t.calls[k[0]][3]
+        self.send("RING", *(['+CLIP: "%s",%d' % (n, number_type(n))] if self.clip and n else []))
+
+    # --- Codec
+    def at_bcc(self, *_):
+        self.send("OK")
+        self.event("requested")
+
+    def codec(self):
+        """Wideband only if the headset states it consistently everywhere (like bta_ag_codec_negotiate)"""
+        return MSBC if self.hf & HF_CODECS and MSBC in self.codecs and (self.sdp is None or self.sdp & SDP_WBS) else CVSD
+
+    def negotiate(self, codec, done):
+        """done(codec) after the headset agrees, done(None) if it does not answer"""
+        if not self.hf & HF_CODECS:
+            return done(CVSD)
+        self.negotiation_end()
+        self.negotiation = (codec, done)
+        self.negotiation_timer = self.timer(NEGOTIATE, self.negotiation_expired)
+        self.send("+BCS: %d" % codec)
+
+    def negotiation_end(self):
+        if self.negotiation_timer:
+            self.timer_cancel(self.negotiation_timer)
+        h, self.negotiation, self.negotiation_timer = self.negotiation, None, None
+        return h
+
+    def negotiation_expired(self):
+        self.negotiation_timer = None
+        h = self.negotiation_end()
+        if h:
+            h[1](None)
+
+    def at_bcs(self, _w, value):
+        c = int(value)
+        h = self.negotiation_end()
+        self.send("OK" if h and h[0] == c else "ERROR")
+        if h:
+            h[1](c if h[0] == c else None)
+
+    def close_all(self):
+        self.closed, self.ready = True, False
+        if self.ring_timer:
+            self.timer_cancel(self.ring_timer)
+            self.ring_timer = None
+        h = self.negotiation_end()
+        if h:
+            h[1](None)
+
+
+# --- Voice connection ----------------------------------------------------------------------------------------------------------
+def enable_voice_path(number):
+    """Kernel switch "offload codecs" on the adapter (mgmt Set Experimental Feature); holds as long as the adapter exists"""
+    with socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW | socket.SOCK_CLOEXEC, socket.BTPROTO_HCI) as s:
+        s.bind((0xffff, 3))             # HCI_DEV_NONE, HCI_CHANNEL_CONTROL
+        s.settimeout(3)
+        d = bytes.fromhex("af29c666ac5f1a88b94f7feece5a69a6") + b"\1"
+        s.send(struct.pack("<HHH", 0x004a, number, len(d)) + d)
+        while True:
+            a = s.recv(1024)
+            if len(a) >= 9 and struct.unpack_from("<H", a)[0] in (1, 2) and struct.unpack_from("<H", a, 6)[0] == 0x004a:
+                if a[8]:
+                    raise OSError("Kernel rejects the voice path over PCM (mgmt error %d), kernel before r321?" % a[8])
+                return
+
+
+class VoiceLink:
+    """SCO with data path PCM. No data runs over the socket, it only holds the connection"""
+
+    def __init__(self, number, local, remote, codec, done, lost):
+        self.done, self.lost, self.source = done, lost, None
+        self.s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET | socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC, socket.BTPROTO_SCO)
+        try:
+            self.s.bind(local.encode())
+            choice = struct.pack("<BBHHBB", 1, KERNEL_CODEC[codec], 0, 0, 1, 0)    # one codec, data path 1 = PCM
+            try:
+                self.s.setsockopt(socket.SOL_BLUETOOTH, socket.BT_CODEC, choice)
+            except OSError:
+                enable_voice_path(number)
+                self.s.setsockopt(socket.SOL_BLUETOOTH, socket.BT_CODEC, choice)
+            try:
+                self.s.connect(remote.encode())
+            except BlockingIOError:
+                pass
+        except BaseException:
+            self.s.close()
+            raise
+        self.timer = GLib.timeout_add(SETUP, self.timed_out)
+        self.listen(GLib.IOCondition.OUT, self.established)
+
+    def listen(self, what, call):
+        self.source = GLib.io_add_watch(self.s.fileno(), 0, what | GLib.IOCondition.ERR | GLib.IOCondition.HUP, call)
+
+    def established(self, *_):
+        self.source = None
+        error = self.s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+        if error:
+            return self.failed("Error %d" % error)
+        GLib.source_remove(self.timer)
+        self.timer = None
+        self.listen(GLib.IOCondition.IN, self.hung_up)
+        self.done(True)
+        return GLib.SOURCE_REMOVE
+
+    def failed(self, text):
+        log("Voice connection:", text)
+        self.close()
+        self.done(False)
+        return GLib.SOURCE_REMOVE
+
+    def timed_out(self):
+        self.timer = None
+        return self.failed("timed out")
+
+    def hung_up(self, _fd, state):
+        if not state & (GLib.IOCondition.HUP | GLib.IOCondition.ERR):
+            try:
+                if self.s.recv(1024):           # should not come over PCM; read it away
+                    return GLib.SOURCE_CONTINUE
+            except OSError:
+                pass
+        self.source = None
+        self.close()
+        self.lost()
+        return GLib.SOURCE_REMOVE
+
+    def close(self):
+        for q in (self.source, self.timer):
+            if q:
+                GLib.source_remove(q)
+        self.source = self.timer = None
+        self.s.close()
+
+
+# --- Connection to ModemManager and BlueZ ---------------------------------------------------------------------------------------
+class MMPhone(Phone):
+    def __init__(self, v, changed):
+        super().__init__()
+        self.v, self.changed, self.modem, self.batch = v, changed, None, None
+        v.signal_subscribe(MM, OM, "InterfacesAdded", MM_PATH, None, 0, lambda c, s, p, i, n, a: self.update(*a.unpack()))
+        v.signal_subscribe(MM, OM, "InterfacesRemoved", MM_PATH, None, 0, lambda c, s, p, i, n, a: self.remove(a.unpack()[0]))
+        for kind in (".Call", ".Modem", ".Modem.Modem3gpp"):
+            v.signal_subscribe(MM, PROPS, "PropertiesChanged", None, MM + kind, 0,
+                               lambda c, s, p, i, n, a: self.update(p, {a.unpack()[0]: a.unpack()[1]}))
+        Gio.bus_watch_name_on_connection(v, MM, 0, lambda *_: self.query(), lambda *_: self.clear())
+
+    def query(self):
+        def got(q, res):
+            try:
+                for p, o in q.call_finish(res).unpack()[0].items():
+                    self.update(p, o)
+            except GLib.Error as e:
+                log("ModemManager:", e.message)
+        self.v.call(MM, MM_PATH, OM, "GetManagedObjects", None, None, 0, 5000, None, got)
+
+    def clear(self):
+        self.calls.clear()
+        self.service, self.bars, self.modem = 0, 0, None
+        self.notify()
+
+    def remove(self, p):
+        if p in self.calls:
+            self.call(p, 7)
+            self.notify()
+        elif p == self.modem:
+            self.clear()
+
+    def update(self, p, o):
+        before = (repr(self.calls), self.service, self.bars, self.roaming)
+        a, m, g = (o.get(MM + x, {}) for x in (".Call", ".Modem", ".Modem.Modem3gpp"))
+        if a:
+            self.call(p, a.get("State", 0), a["Direction"] == 1 if "Direction" in a else None, a.get("Number"))
+        if m:
+            self.modem = p
+            if "State" in m:
+                self.service = int(m["State"] >= 8)        # registered
+            if "SignalQuality" in m:
+                self.bars = min((m["SignalQuality"][0] + 10) // 20, 5)
+            if m.get("OwnNumbers"):
+                self.own = m["OwnNumbers"][0]
+        if "RegistrationState" in g:
+            self.roaming = int(g["RegistrationState"] == 5)
+        self.name = g.get("OperatorName", self.name)
+        if before != (repr(self.calls), self.service, self.bars, self.roaming):
+            self.notify()
+
+    def notify(self):
+        """Collect briefly: state and number of a new call come in several messages"""
+        if not self.batch:
+            def run():
+                self.batch = None
+                self.changed()
+                return GLib.SOURCE_REMOVE
+            self.batch = GLib.timeout_add(30, run)
+
+    def notify_now(self):
+        if self.batch:
+            GLib.source_remove(self.batch)
+            self.batch = None
+            self.changed()
+
+    def invoke(self, path, kind, method, args=None, done=None):
+        def got(q, res):
+            try:
+                w = q.call_finish(res).unpack()
+            except GLib.Error as e:
+                log(method + ":", e.message)
+                w = None
+            if done:
+                done(w)
+        self.v.call(MM, path, MM + kind, method, args, None, 0, 60000, None, got)
+
+    def answer(self, done):
+        k = self.with_state(RINGING, WAITING)
+        self.invoke(k[0], ".Call", "Accept", None, lambda w: done(w is not None)) if k else done(False)
+
+    def hang_up(self, ids):
+        for k in ids:
+            self.invoke(k, ".Call", "Hangup")
+
+    def dial(self, number, done):
+        if not self.modem or self.with_state(DIALING, ALERTING, RINGING, ACTIVE, HELD, WAITING):
+            return done(False)
+
+        def created(w):
+            if not w:
+                return done(False)
+            # Start answers late; the headset expects its OK at once and sees the rest in the indicators
+            self.invoke(w[0], ".Call", "Start")
+            done(True)
+        self.invoke(self.modem, ".Modem.Voice", "CreateCall", GLib.Variant("(a{sv})", ({"number": GLib.Variant("s", number)},)), created)
+
+    def dtmf(self, digit):
+        for k in self.with_state(ACTIVE):
+            self.invoke(k, ".Call", "SendDtmf", GLib.Variant("(s)", (digit,)))
+
+
+class Connection:
+    """One connected headset: control channel (RFCOMM) and, while speaking, the voice connection"""
+
+    def __init__(self, service, path, fd, sdp, name, addresses):
+        self.d, self.path, self.name, self.addresses = service, path, name, addresses
+        self.s = socket.socket(fileno=fd)
+        self.s.setblocking(False)
+        self.f = HandsFree(service.phone, self.send, self.event, self.timer, GLib.source_remove, sdp)
+        self.link = self.request = None
+        self.source = GLib.io_add_watch(self.s.fileno(), 0, GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR, self.read)
+
+    @staticmethod
+    def timer(ms, call):
+        return GLib.timeout_add(ms, lambda: call() and False)
+
+    def send(self, text):
+        try:
+            self.s.send(text.encode("ascii", "replace"))
+        except OSError as e:
+            log("Headset:", e)
+
+    def read(self, *_):
+        try:
+            d = self.s.recv(4096)
+        except BlockingIOError:
+            return GLib.SOURCE_CONTINUE
+        except OSError:
+            d = b""
+        if d:
+            self.f.receive(d)
+            return GLib.SOURCE_CONTINUE
+        self.source = None
+        self.close()
+        return GLib.SOURCE_REMOVE
+
+    def event(self, what, *values):
+        self.d.event(self, what, *values)
+
+    def audio_on(self, done):
+        """done(sample rate or 0)"""
+        if self.link or self.request:
+            return done(0)
+        self.request = done
+        self.attempt(self.f.codec())
+
+    def attempt(self, codec):
+        def agreed(c):
+            if not self.request:
+                return
+            if c is None:
+                log("Headset does not agree to codec %d" % codec)
+                return next_codec()
+            try:
+                self.link = self.d.voice_link(*self.addresses, c, lambda ok: established(c) if ok else next_codec(), self.audio_lost)
+            except OSError as e:
+                log("Voice connection:", e)
+                self.audio_done(0)
+
+        def next_codec():
+            self.link = None
+            self.attempt(CVSD) if codec == MSBC and self.request else self.audio_done(0)
+
+        def established(c):
+            log("Audio to the headset is up, %s" % {CVSD: "CVSD (8 kHz)", MSBC: "mSBC (16 kHz)"}[c])
+            self.audio_done(RATE[c])
+        self.f.negotiate(codec, agreed)
+
+    def audio_done(self, rate):
+        done, self.request = self.request, None
+        if done:
+            done(rate)
+
+    def audio_lost(self):
+        self.link = None
+        log("Headset ended the audio")
+        self.d.event(self, "audio_lost")
+
+    def audio_off(self):
+        if self.link:
+            self.link.close()
+            self.link = None
+        self.f.negotiation_end()
+        self.audio_done(0)
+
+    def close(self):
+        if self.f.closed:
+            return
+        self.f.closed = True
+        self.audio_off()
+        self.f.close_all()
+        if self.source:
+            GLib.source_remove(self.source)
+            self.source = None
+        self.s.close()
+        self.d.disconnected(self)
+
+
+class Service:
+    def __init__(self, v, voice_link=VoiceLink):
+        self.v, self.voice_link, self.connections, self.active, self.attempts = v, voice_link, {}, None, 0
+        self.phone = MMPhone(v, self.phone_changed)
+        kinds = Gio.DBusNodeInfo.new_for_xml(XML).interfaces
+        v.register_object(PATH, kinds[0], self.handle_call, None, None)
+        v.register_object(PROFILE_PATH, kinds[1], self.profile, None, None)
+        Gio.bus_watch_name_on_connection(v, BLUEZ, 0, lambda *_: self.register(), None)
+
+    def register(self):
+        o = {"Name": GLib.Variant("s", "Phone"), "Version": GLib.Variant("q", 0x0107), "Features": GLib.Variant("q", FEATURES_SDP),
+             "RequireAuthentication": GLib.Variant("b", True), "RequireAuthorization": GLib.Variant("b", False)}
+
+        def got(q, res):
+            try:
+                q.call_finish(res)
+                self.attempts = 0
+                log("Hands-free profile registered")
+            except GLib.Error as e:
+                # when a session registers, PulseAudio still holds the profile for a moment
+                self.attempts += 1
+                log("Hands-free profile:", e.message)
+                if self.attempts < 30:
+                    GLib.timeout_add_seconds(10, lambda: self.register() and False)
+        self.v.call(BLUEZ, "/org/bluez", BLUEZ + ".ProfileManager1", "RegisterProfile", GLib.Variant("(osa{sv})", (PROFILE_PATH, HFP_AG, o)),
+                    None, 0, 5000, None, got)
+
+    # --- BlueZ
+    def profile(self, v, sender, path, iface, method, args, invocation):
+        if method == "NewConnection":
+            device, handle, values = args.unpack()
+            fd = invocation.get_message().get_unix_fd_list().get(handle)
+            if device in self.connections:
+                self.connections[device].close()
+
+            def proceed(name, addresses):
+                self.connections[device] = Connection(self, device, fd, values.get("Features"), name, addresses)
+            self.read_device(device, proceed, lambda: socket.socket(fileno=fd).close())
+        elif method == "RequestDisconnection" and args.unpack()[0] in self.connections:
+            self.connections[args.unpack()[0]].close()
+        elif method == "Release":
+            log("BlueZ is shutting down")
+        invocation.return_value(None)
+
+    def read_device(self, device, done, failed):
+        adapter = device.rsplit("/", 1)[0]
+
+        def got(q, res):
+            try:
+                o = q.call_finish(res).unpack()[0]
+                g, a = o[device][BLUEZ + ".Device1"], o[adapter][BLUEZ + ".Adapter1"]
+            except (GLib.Error, KeyError) as e:
+                log("Headset unknown:", e)
+                return failed()
+            done(g.get("Alias", ""), (int(re.sub(r"\D", "", adapter.rsplit("/", 1)[1])), a["Address"], g["Address"]))
+        self.v.call(BLUEZ, "/", OM, "GetManagedObjects", None, None, 0, 5000, None, got)
+
+    def signal(self, name, typ=None, *values):
+        self.v.emit_signal(None, PATH, NAME, name, GLib.Variant(typ, values) if typ else None)
+
+    def event(self, h, what, *values):
+        if what == "ready":
+            if self.active and self.active is not h:
+                self.active.audio_off()
+            self.active = h
+            log("Headset connected")
+            self.signal("Connected", "(bs)", True, h.name)
+        elif h is not self.active:
+            return
+        elif what == "requested":
+            self.signal("AudioRequested")
+        elif what == "audio_lost":
+            self.signal("AudioLost")
+        elif what == "volume":
+            self.signal("Volume", "(uu)", values[0], 15)
+
+    def disconnected(self, h):
+        if self.connections.get(h.path) is h:
+            del self.connections[h.path]
+        log("Headset disconnected")
+        if h is self.active:
+            self.active = next((x for x in self.connections.values() if x.f.ready), None)
+            self.signal("Connected", "(bs)", bool(self.active), self.active.name if self.active else "")
+
+    def phone_changed(self):
+        for h in list(self.connections.values()):
+            h.f.notify()
+
+    # --- oriole-call-audio
+    def handle_call(self, v, sender, path, iface, method, args, invocation):
+        h = self.active
+        if method == "State":
+            return invocation.return_value(GLib.Variant("(bs)", (bool(h), h.name if h else "")))
+        if method == "Volume":
+            if h:
+                h.f.step(args.unpack()[0])
+            return invocation.return_value(None)
+
+        def done(rate):
+            if rate:
+                invocation.return_value(GLib.Variant("(ub)", (rate, h.f.nrec)))
+            else:
+                invocation.return_dbus_error(NAME + ".NoAudio", "no voice connection")
+        if not args.unpack()[0]:
+            if h:
+                h.audio_off()
+            return invocation.return_value(GLib.Variant("(ub)", (0, False)))
+        self.phone.notify_now()            # first the call indicator, then negotiate the codec
+        h.audio_on(done) if h else done(0)
+
+    def shutdown(self):
+        for h in list(self.connections.values()):
+            h.close()
+
+
+def main():
+    v = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+    loop = GLib.MainLoop()
+    d = Service(v)
+    Gio.bus_own_name_on_connection(v, NAME, 0, None, lambda *_: loop.quit())
+    for s in (signal.SIGTERM, signal.SIGINT):
+        GLibUnix.signal_add(GLib.PRIORITY_HIGH, s, loop.quit)
+    loop.run()
+    d.shutdown()
+
+
+from gi.repository import Gio, GLib, GLibUnix  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

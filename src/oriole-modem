@@ -1,0 +1,1433 @@
+#!/usr/bin/env python3
+"""oriole-modem: the modem of the Pixel 6 (Exynos 5123) for the user interface.
+
+Serves the D-Bus interface of ModemManager (org.freedesktop.ModemManager1) and replaces it: NetworkManager gets mobile
+internet through it, Chatty gets the SMS, the status bar gets network and reception. The service talks to the modem like
+Android's libsitril does, via SIT on /dev/umts_ipc0 (sit.py).
+
+Prerequisite: oriole-modem-firmware.service has started the modem (cbd, rfsd in the isolated environment).
+
+SMS stay in /var/lib/modem/sms until an app deletes them; they are acknowledged only after they are saved. Deleted ones go
+to /var/lib/modem/sms/archive for 30 days (older installations used sms/archiv, which is still pruned but never written).
+Numbers, contents, IMEI, ICCID and IMSI never appear in the log.
+
+Calls run over IMS (ims.py), the audio over oriole-call-audio. Emergency calls are untested.
+
+Not included: calls without IMS (2G), PIN entry, manual network selection, 5G.
+"""
+import glob
+import ipaddress
+import json
+import os
+import re
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import ims  # noqa: E402
+import sit  # noqa: E402
+import sms  # noqa: E402
+from gi.repository import Gio, GLib, GLibUnix  # noqa: E402
+
+CHANNEL = os.environ.get("MODEM_CHANNEL", "/dev/umts_ipc0")
+AT_CHANNEL = os.environ.get("MODEM_AT", "/dev/umts_router")
+OEM_CHANNEL = os.environ.get("MODEM_OEM", "/dev/oem_ipc1")
+DISPLAY = os.environ.get("MODEM_DISPLAY", "/sys/class/drm/card*-DSI-1/dpms")
+STATE_PATH = os.environ.get("MODEM_STATE", "/sys/devices/platform/cpif/modem_state")
+SMS_DIR = os.environ.get("MODEM_SMS", "/var/lib/modem/sms")
+SERVICE_FILE = os.environ.get("MODEM_SERVICE_FILE", "/var/lib/modem/service.json")
+# Name used up to the move to the separate repository (modem-google-oriole r12): read if it is the only one, never written
+# and never removed. Its keys "an" and "arten" are accepted as aliases for "enabled" and "modes".
+LEGACY_SERVICE_FILE = os.path.join(os.path.dirname(SERVICE_FILE), "dienst.json")
+# SIM data of this modem start: the modem reports them only once; this way the service survives a restart of its own.
+# oriole-modem-firmware deletes the file at every modem start.
+SIM_FILE = os.environ.get("MODEM_SIM_FILE", "/run/oriole-modem/sim.json")
+XML = os.environ.get("MODEM_XML", "/usr/share/dbus-1/interfaces")
+PROVIDERS = "/usr/share/mobile-broadband-provider-info/serviceproviders.xml"
+TEST_BUS = os.environ.get("MODEM_TEST_BUS")      # session bus instead of system bus, no polkit, no network commands
+
+MM = "org.freedesktop.ModemManager1"
+ROOT = "/org/freedesktop/ModemManager1"
+MODEM, SIM = ROOT + "/Modem/0", ROOT + "/SIM/0"
+ERRORS = MM + ".Error."
+APPS = os.environ.get("MODEM_APPS", "chatty").split(",")        # programs that fetch SMS and keep them themselves
+# MMModemState
+DISABLED, ENABLED, SEARCHING, REGISTERED, CONNECTING, CONNECTED = 3, 6, 7, 8, 10, 11
+ALLOWED_MODES = {2: 0x206, 8: 0x80, 10: 0x286}   # MMModemMode (2G 2, 4G 8) -> mask of the modem
+# radio technology of the modem (Android RadioTechnology) -> MMModemAccessTechnology
+TECHNOLOGY = {1: 1 << 3, 2: 1 << 4, 3: 1 << 5, 9: 1 << 6, 10: 1 << 7, 11: 1 << 8, 14: 1 << 14, 15: 1 << 9, 16: 1 << 1,
+              19: 1 << 14, 20: 1 << 15}
+# 0x0928, bits like Android's IndicationFilter: signal strength, network state, link dormancy, throughput, channel ...
+FILTER_AWAKE, FILTER_SLEEP = 0x7F, 0
+BUILD = "CP3A.261005.002.A1"     # build of the stock firmware, part of the device identification towards IMS
+PERMISSIONS = {  # method -> polkit action; everything else is allowed for whoever the D-Bus rule lets through
+    "Messaging": ("List", "Create", "Delete", "SetDefaultStorage"), "Sms": ("Send", "Store"),
+    "Modem": ("Enable", "CreateBearer", "DeleteBearer", "SetPowerState", "SetCurrentModes", "SetPrimarySimSlot"),
+    "Voice": ("CreateCall", "DeleteCall", "HoldAndAccept", "HangupAndAccept", "HangupAll", "Transfer"),
+    "Call": ("Start", "Accept", "Deflect", "JoinMultiparty", "LeaveMultiparty", "Hangup", "SendDtmf"),
+    "Simple": ("Connect", "Disconnect"), "Bearer": ("Connect", "Disconnect")}
+ACTION = {"Voice": "Voice", "Call": "Voice", "Messaging": "Messaging", "Sms": "Messaging", "Modem": "Device.Control",
+          "Simple": "Device.Control", "Bearer": "Device.Control"}
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+def notify_ready():
+    target = os.environ.get("NOTIFY_SOCKET")
+    if target:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        s.sendto(b"READY=1", "\0" + target[1:] if target[0] == "@" else target)
+        s.close()
+
+
+class ModemError(Exception):
+    def __init__(self, kind, text):
+        super().__init__(text)
+        self.kind = kind
+
+
+# ---- Flows: generators that wait for answers (yield channel.ask(...), yield wait(...)) ----
+
+def run_flow(gen, done=None):
+    """Drive a generator to its end. The result goes to done(value, error)."""
+    def advance(value=None, error=None):
+        try:
+            step = gen.throw(error) if error else gen.send(value)
+        except StopIteration as e:
+            if done:
+                done(e.value, None)
+            return
+        except Exception as e:  # noqa: BLE001 - report to the caller, the service keeps running
+            if not isinstance(e, ModemError):
+                log("Flow: %r" % e)
+            if done:
+                done(None, e)
+            return
+        step(advance)
+    advance()
+
+
+def wait(seconds):
+    def start(advance):
+        GLib.timeout_add(int(seconds * 1000), lambda: (advance(), False)[1])
+    return start
+
+
+def open_channel():
+    return os.open(CHANNEL, os.O_RDWR | os.O_NONBLOCK)
+
+
+class Channel:
+    """SIT channel: requests with a sequence number, indications go to indication_fn(number, bytes)"""
+
+    def __init__(self, indication_fn, gone_fn):
+        self.fd = open_channel()
+        self.nr, self.pending, self.indication_fn, self.gone_fn = 0, {}, indication_fn, gone_fn
+        self.watch = GLibUnix.fd_add_full(GLib.PRIORITY_DEFAULT, self.fd, GLib.IOCondition.IN | GLib.IOCondition.HUP |
+                                          GLib.IOCondition.ERR, self._read)
+
+    def _read(self, fd, condition):
+        try:
+            b = os.read(fd, 0x10020)
+        except BlockingIOError:
+            return True
+        except OSError:
+            b = b""
+        if not b:
+            self.watch = None
+            self.gone_fn()
+            return False
+        if len(b) >= 8:
+            kind, _, mid, _ = struct.unpack_from("<BBHH", b)
+            if kind == 2:
+                self.indication_fn(mid, b)
+            elif kind == 1 and len(b) >= 12:
+                f = self.pending.pop(struct.unpack_from("<I", b, 6)[0], None)
+                if f:
+                    GLib.source_remove(f[1])
+                    f[0]((b[10], b[12:]))
+        return True
+
+    def ask(self, mid, data=b"", seconds=30):
+        """yield channel.ask(...) -> (error, data); error None = no answer"""
+        def start(advance):
+            self.nr = (self.nr + 1) & 0x7FFFFFFF or 1
+            n = self.nr
+
+            def timeout():
+                self.pending.pop(n, None)
+                log("Modem does not answer 0x%04x" % mid)
+                advance((None, b""))
+                return False
+            self.pending[n] = (advance, GLib.timeout_add(int(seconds * 1000), timeout))
+            try:
+                os.write(self.fd, struct.pack("<BBHHIBB", 0, 0, mid, 12 + len(data), n, 0, 0) + data)
+            except OSError as e:
+                GLib.source_remove(self.pending.pop(n)[1])
+                GLib.idle_add(lambda: (advance(None, ModemError("Core.Failed", "Channel: %s" % e)), False)[1])
+        return start
+
+    def close(self):
+        if self.watch:
+            GLib.source_remove(self.watch)
+            self.watch = None
+        os.close(self.fd)
+        for advance, timer in list(self.pending.values()):
+            GLib.source_remove(timer)
+            advance((None, b""))
+        self.pending.clear()
+
+
+def parse_signal(g):
+    """Data of 0x0900 and 0x0906 -> (quality, new), LTE values, GSM values"""
+    q, lte, gsm = (0, True), {}, {}
+    if len(g) >= 198:
+        mask = struct.unpack_from("<H", g)[0]
+        w = struct.unpack_from("<49i", g, 2)
+        if mask & 4 and 30 <= abs(w[16]) <= 160:
+            rsrp = -abs(w[16])
+            q = (quality(rsrp=rsrp), True)
+            lte = {"rsrp": GLib.Variant("d", rsrp)}
+            if 0 < abs(w[17]) < 40:
+                lte["rsrq"] = GLib.Variant("d", -abs(w[17]))
+        elif mask & 1 and 0 <= w[0] <= 31:
+            q = (quality(rssi=w[0]), True)
+            gsm = {"rssi": GLib.Variant("d", -113 + 2 * w[0])}
+    return q, lte, gsm
+
+
+class SideChannel:
+    """Requests of the modem to Android's shared_modem_platform (/dev/oem_ipc1, protocol ModemSvcMessage, protobuf).
+
+    The modem reports its temperature as a request. Without an answer it repeats it every 10 s as long as the radio is awake,
+    and wakes the sleeping phone every time, which wakes the radio again (2026-12-17). An answer ends that."""
+    TEMPERATURE = b"\x08\x01\x15\x0a\0\0\0\x1d"       # kind 1 = request, number 10, then a 4 byte code
+
+    def __init__(self):
+        self.fd, self.unknown = os.open(OEM_CHANNEL, os.O_RDWR | os.O_NONBLOCK), set()
+        self.watch = GLibUnix.fd_add_full(GLib.PRIORITY_DEFAULT, self.fd, GLib.IOCondition.IN | GLib.IOCondition.HUP |
+                                          GLib.IOCondition.ERR, self._read)
+
+    def _read(self, fd, condition):
+        try:
+            b = os.read(fd, 0x10000)
+        except BlockingIOError:
+            return True
+        except OSError:
+            b = b""
+        if not b:
+            self.watch = None
+            return False
+        if b.startswith(self.TEMPERATURE) and len(b) >= 12:
+            # kind 2 = answer, same number and code, field 10 with an empty answer 2
+            try:
+                os.write(fd, b"\x08\x02" + b[2:12] + b"\x52\x02\x12\0")
+            except OSError as e:
+                log("Side channel:", e)
+        elif b[:8] not in self.unknown:
+            self.unknown.add(b[:8])
+            log("Side channel: unknown message %s, %d bytes" % (b[:7].hex(), len(b)))
+        return True
+
+    def close(self):
+        if self.watch:
+            GLib.source_remove(self.watch)
+        os.close(self.fd)
+
+
+def display_off():
+    for p in glob.glob(DISPLAY):
+        try:
+            with open(p) as f:
+                return f.read().strip() == "Off"
+        except OSError:
+            pass
+    return False
+
+
+def at(command, seconds=8):
+    """short AT command (only at start); -> answer or None"""
+    try:
+        fd = os.open(AT_CHANNEL, os.O_RDWR | os.O_NONBLOCK)
+    except OSError:
+        return None
+    import select
+    try:
+        while select.select([fd], [], [], 0.02)[0]:
+            os.read(fd, 4096)
+        os.write(fd, command.encode() + b"\r")
+        p, end = b"", time.monotonic() + seconds
+        while time.monotonic() < end:
+            if select.select([fd], [], [], 0.2)[0]:
+                p += os.read(fd, 4096)
+                if re.search(rb"\r\n(OK|ERROR|\+CM[ES] ERROR[^\r]*)\r\n", p):
+                    return p.decode("latin1")
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+    return None
+
+
+# ---- D-Bus ----
+
+class Bus:
+    """Objects with the interfaces from ModemManager's XML, including the ObjectManager"""
+
+    def __init__(self, connection, service):
+        self.v, self.service, self.objects = connection, service, {}
+        self.info = {}
+        for f in glob.glob(XML + "/" + MM + "*.xml"):
+            for i in Gio.DBusNodeInfo.new_for_xml(open(f).read()).interfaces:
+                self.info[i.name] = i
+        om = Gio.DBusNodeInfo.new_for_xml("""<node><interface name="org.freedesktop.DBus.ObjectManager">
+          <method name="GetManagedObjects"><arg type="a{oa{sa{sv}}}" direction="out"/></method>
+          <signal name="InterfacesAdded"><arg type="o"/><arg type="a{sa{sv}}"/></signal>
+          <signal name="InterfacesRemoved"><arg type="o"/><arg type="as"/></signal></interface></node>""").interfaces[0]
+        self.v.register_object(ROOT, om, self._om, None, None)
+
+    def type_of(self, iface, name):
+        return next(p.signature for p in self.info[iface].properties if p.name == name)
+
+    def _all(self, path):
+        return {i: {n: GLib.Variant(self.type_of(i, n), w) for n, w in e.items()} for i, e in self.objects[path][0].items()}
+
+    def _om(self, v, sender, path, iface, method, args, invocation):
+        invocation.return_value(GLib.Variant("(a{oa{sa{sv}}})", ({p: self._all(p) for p in self.objects if "/Modem/" in p},)))
+
+    def add(self, path, interfaces):
+        """interfaces: short name -> properties; missing properties are a programming error"""
+        e, ids = {}, []
+        for short, values in interfaces.items():
+            name = MM + ("." + short if short else "")
+            expected = {p.name for p in self.info[name].properties}
+            if expected != set(values):
+                raise ValueError("%s: %s" % (name, expected ^ set(values)))
+            e[name] = dict(values)
+        self.objects[path] = (e, ids)
+        for name in e:
+            ids.append(self.v.register_object(path, self.info[name], self._call, self._get_property, None))
+        if "/Modem/" in path:   # like ModemManager: SIM, bearer and SMS are not in the object list
+            self.v.emit_signal(None, ROOT, "org.freedesktop.DBus.ObjectManager", "InterfacesAdded",
+                               GLib.Variant("(oa{sa{sv}})", (path, self._all(path))))
+
+    def remove(self, path):
+        if path not in self.objects:
+            return
+        e, ids = self.objects.pop(path)
+        for i in ids:
+            self.v.unregister_object(i)
+        if "/Modem/" in path:
+            self.v.emit_signal(None, ROOT, "org.freedesktop.DBus.ObjectManager", "InterfacesRemoved",
+                               GLib.Variant("(oas)", (path, list(e))))
+
+    def _get_property(self, v, sender, path, iface, name):
+        return GLib.Variant(self.type_of(iface, name), self.objects[path][0][iface][name])
+
+    def get(self, path, short, name):
+        return self.objects[path][0][MM + "." + short][name]
+
+    def set(self, path, short, **values):
+        if path not in self.objects:
+            return
+        iface = MM + "." + short
+        e = self.objects[path][0][iface]
+        changed = {n: w for n, w in values.items() if e[n] != w}
+        if changed:
+            e.update(changed)
+            self.v.emit_signal(None, path, "org.freedesktop.DBus.Properties", "PropertiesChanged", GLib.Variant(
+                "(sa{sv}as)", (iface, {n: GLib.Variant(self.type_of(iface, n), w) for n, w in changed.items()}, [])))
+
+    def emit(self, path, short, name, typ, *values):
+        self.v.emit_signal(None, path, MM + "." + short, name, GLib.Variant(typ, values))
+
+    def _call(self, v, sender, path, iface, method, args, invocation):
+        short = iface[len(MM) + 1:].rsplit(".", 1)[-1]
+        out = "".join(a.signature for m in self.info[iface].methods if m.name == method for a in m.out_args)
+
+        def done(value, error):
+            if error:
+                invocation.return_dbus_error(ERRORS + (error.kind if isinstance(error, ModemError) else "Core.Failed"), str(error))
+            else:
+                invocation.return_value(GLib.Variant("(%s)" % out, (value,)) if out else None)
+
+        def run():
+            f = getattr(self.service, "m_%s_%s" % (short or "Root", method), None)
+            if not f:
+                done(None, ModemError("Core.Unsupported", "%s.%s does not exist here" % (short, method)))
+                return
+            try:
+                r = f(path, *args.unpack())
+            except Exception as e:  # noqa: BLE001
+                done(None, e)
+                return
+            if hasattr(r, "send"):
+                run_flow(r, done)
+            else:
+                done(r, None)
+
+        if short == "Messaging" and method == "Delete":
+            self.service.deleted_by(v, sender, args.unpack()[0])
+
+        if TEST_BUS or method not in PERMISSIONS.get(short, ()):
+            run()
+            return
+
+        def asked(q, res):
+            try:
+                yes = q.call_finish(res).unpack()[0][0]
+            except GLib.Error as e:
+                log("polkit:", e.message)
+                yes = False
+            if yes:
+                run()
+            else:
+                done(None, ModemError("Core.Unauthorized", "not allowed"))
+        self.v.call("org.freedesktop.PolicyKit1", "/org/freedesktop/PolicyKit1/Authority",
+                    "org.freedesktop.PolicyKit1.Authority", "CheckAuthorization",
+                    GLib.Variant("((sa{sv})sa{ss}us)", (("system-bus-name", {"name": GLib.Variant("s", sender)}),
+                                                       MM + "." + ACTION[short], {}, 0, "")),
+                    GLib.VariantType("((bba{ss}))"), Gio.DBusCallFlags.NONE, -1, None, asked)
+
+
+# ---- Network ----
+
+def run_cmd(*a, input=None):
+    if TEST_BUS:
+        return
+    r = subprocess.run(a, input=input, capture_output=True, text=True)
+    if r.returncode:
+        raise ModemError("Core.Failed", "%s: %s" % (" ".join(a[:4]), r.stderr.strip()[:120]))
+
+
+def default_apn(mccmnc):
+    """(apn, user, password) for the attach from mobile-broadband-provider-info"""
+    try:
+        for gsm in ET.parse(PROVIDERS).getroot().iter("gsm"):
+            if any(n.get("mcc") == mccmnc[:3] and n.get("mnc") == mccmnc[3:] for n in gsm.findall("network-id")):
+                a = [a for a in gsm.findall("apn") if any(u.get("type") == "internet" for u in a.findall("usage"))]
+                # Telekom: "Default dualstack" is not first; otherwise the first one without a restriction in its name
+                a.sort(key=lambda a: ("default" not in (a.findtext("name") or "").lower(),
+                                      "only" in (a.findtext("name") or "").lower()))
+                if a:
+                    return a[0].get("value"), a[0].findtext("username") or "", a[0].findtext("password") or ""
+    except (OSError, ET.ParseError):
+        pass
+    return "", "", ""
+
+
+def quality(rsrp=None, rssi=None):
+    """Reception in percent; for LTE such that Android's bar limits (-128, -118, -108, -98 dBm) lie at 20, 40, 60, 80 %"""
+    q = (rsrp + 138) * 2 if rsrp is not None else rssi * 100 // 31
+    return max(0, min(100, q))
+
+
+def parse_data_call(r):
+    """sit_pdp_data_call_item -> dict (offsets: SIT protocol, "answer to 0x0600")"""
+    status, cid, active, kind = struct.unpack_from("<HBBB", r)
+    d = {"status": status, "cid": cid, "v4": None, "v6": None, "dns4": [], "dns6": [], "mtu": struct.unpack_from("<I", r, 0x7F)[0]}
+    if status == 0 and kind & 1:
+        d["v4"] = str(ipaddress.ip_address(r[5:9]))
+    if status == 0 and kind & 2:
+        d["v6"] = str(ipaddress.ip_address(r[9:25]))
+    for field, bit, n, places in (("dns4", 1, 4, (0x1A, 0x2E)), ("dns6", 2, 16, (0x1E, 0x32))):
+        if r[0x19] & bit:
+            a = [ipaddress.ip_address(r[i:i + n]) for i in places]
+            d[field] = [str(x) for x in a if not x.is_unspecified]
+    return d
+
+
+def load_service_state():
+    """Settings of the service: service.json, otherwise the old dienst.json (read only); old keys count as aliases"""
+    state = {}
+    for path in (SERVICE_FILE, LEGACY_SERVICE_FILE):
+        if os.path.exists(path):
+            try:
+                with open(path) as f:
+                    state = json.load(f)
+            except (OSError, ValueError):
+                state = {}
+            break
+    for old, new in (("an", "enabled"), ("arten", "modes")):
+        if old in state:
+            state.setdefault(new, state.pop(old))
+    return state
+
+
+def load_sim_file():
+    """SIM data of this modem start; the key "netz" of older versions counts as an alias for "network" """
+    with open(SIM_FILE) as f:
+        sim = json.load(f)
+    if "netz" in sim:
+        sim.setdefault("network", sim.pop("netz"))
+    return sim
+
+
+class Service:
+    def __init__(self, v):
+        self.channel = self.side = self.lock = None
+        self.sleeping = self.waiting_for_display = False
+        self.sim = {}           # SIM: network, name, imsi, iccid
+        self.package_set = False
+        self.eps = None         # attach APN set last
+        self.state = DISABLED
+        self.reg = (0, 0)       # (registered like MMModem3gppRegistrationState, technology)
+        self.bearers = {}       # path -> dict(cid, properties)
+        self.sms = {}           # path -> dict(files, ...)
+        self.parts = {}         # (sender, number, count) -> {part: (file, content)}
+        self.calls = {}         # path -> dict(nr = number at the modem or None)
+        self.audio_on = False
+        self.counter = {"Bearer": 0, "SMS": 0, "Call": 0}
+        self.net_scheduled = self.busy = False
+        self.tpid = []
+        self.ims_state, self.ims_run, self.ims_pause = "off", 0, 0
+        self.prefs = load_service_state()
+        self.prefs.setdefault("enabled", True)
+        self.prefs.setdefault("modes", 10)
+        os.makedirs(SMS_DIR + "/archive", 0o700, exist_ok=True)
+        self.bus = Bus(v, self)
+        self.bus.add(ROOT, {"": {"Version": "1.24.0"}})
+        self.imei = ""
+        GLib.timeout_add_seconds(2, self.look_for_modem)
+        GLib.timeout_add_seconds(30, self.tick)
+
+    # ---- Sleep ----
+    def register_sleep(self, v):
+        """Before sleep the modem reports only what matters (calls, SMS, end of a connection). It reports everything again only
+        when the display is on, like on Android (DeviceStateMonitor)"""
+        self.v = v
+        v.signal_subscribe("org.freedesktop.login1", "org.freedesktop.login1.Manager", "PrepareForSleep",
+                           "/org/freedesktop/login1", None, Gio.DBusSignalFlags.NONE,
+                           lambda c, s, p, i, n, a: self.sleep(a.unpack()[0]))
+        self.inhibit()
+
+    def inhibit(self):
+        def got(q, res):
+            try:
+                r, fds = q.call_with_unix_fd_list_finish(res)
+                self.lock = fds.get(r.unpack()[0])
+            except GLib.Error as e:
+                log("Sleep lock:", e.message)
+        self.v.call_with_unix_fd_list("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+                                      "Inhibit", GLib.Variant("(ssss)", ("sleep", "oriole-modem", "Modem indications", "delay")),
+                                      GLib.VariantType("(h)"), Gio.DBusCallFlags.NONE, -1, None, None, got)
+
+    def sleep(self, going):
+        self.sleeping = going
+
+        def run():
+            if going:
+                yield from self.filter_indications(FILTER_SLEEP)
+                if self.lock is not None:
+                    os.close(self.lock)
+                    self.lock = None
+            else:
+                self.inhibit()
+                if not self.waiting_for_display:
+                    self.waiting_for_display = True
+                    if self.display_on():
+                        GLib.timeout_add(1000, self.display_on)
+        run_flow(run())
+
+    def filter_indications(self, mask):
+        if self.channel and self.sim:
+            yield self.channel.ask(0x928, struct.pack("<I", mask), 2)
+
+    def display_on(self):
+        """after waking up: as soon as the display is on, have everything reported again. -> True: keep waiting"""
+        if self.sleeping or not display_off():
+            self.waiting_for_display = False
+            if not self.sleeping:
+                run_flow(self.filter_indications(FILTER_AWAKE))
+                self.schedule_net()
+            return False
+        return True
+
+    def save_prefs(self):
+        with open(SERVICE_FILE + ".new", "w") as f:
+            json.dump(self.prefs, f)
+        os.rename(SERVICE_FILE + ".new", SERVICE_FILE)
+
+    # ---- Modem comes and goes ----
+    def look_for_modem(self):
+        if self.channel:
+            return True
+        try:
+            with open(STATE_PATH) as f:
+                online = f.read().strip() == "ONLINE"
+        except OSError:
+            online = False
+        if online:
+            try:
+                self.channel = Channel(self.indication, self.gone)
+            except OSError as e:
+                log("Channel:", e)
+                return True
+            log("Modem is up")
+            try:
+                self.side = SideChannel()
+            except OSError as e:
+                log("Side channel:", e)
+            run_flow(self.start(), lambda w, f: log("Start: %s" % f) if f else None)
+        return True
+
+    def gone(self):
+        if not self.channel:
+            return
+        log("Modem is gone")
+        k, self.channel = self.channel, None
+        k.close()
+        if self.side:
+            self.side.close()
+            self.side = None
+        for p in list(self.bearers):
+            self.net_down(self.bearers[p]["cid"])
+            self.bus.remove(p)
+        self.bearers.clear()
+        self.bus.remove(MODEM)
+        self.bus.remove(SIM)
+        for p in list(self.sms):
+            self.bus.remove(p)
+        self.sms.clear()
+        for p in list(self.calls):
+            self.call_state(p, 7, 6)
+            self.bus.remove(p)
+        self.calls.clear()
+        self.sim, self.package_set, self.eps, self.reg = {}, False, None, (0, 0)
+        self.ims_state = "off"
+        self.ims_run += 1
+
+    def start(self):
+        k = self.channel
+        t = time.localtime()
+        yield k.ask(0x949, bytes([t.tm_year - 1900, t.tm_mon - 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec]), 10)
+        a = at("AT+CGSN") or ""
+        m = re.search(r":\s*(\d{15})", a)
+        self.imei = m[1] if m else ""
+        version = (at("AT+CGMR") or "")
+        m = re.search(r"g5123b-[\w-]+", version) or re.search(r"g5123b-[\w-]+", at("ATI") or "")
+        version = m[0] if m else "unknown"
+        try:
+            self.sim = load_sim_file()
+            self.package_set = True
+            log("SIM already read")
+        except (OSError, ValueError):
+            pass
+        # flight mode: only then does the modem read the SIM; during startup it may still be too early for that
+        for _ in range(0 if self.sim else 8):
+            at("AT+CFUN=4")
+            for _ in range(8):
+                if self.sim:
+                    break
+                yield wait(1)
+            if self.sim or self.channel is not k:
+                break
+        if self.channel is not k:
+            return
+        for _ in range(20):
+            if self.package_set or not self.sim:
+                break
+            yield wait(0.5)
+        log("SIM: %s, carrier package %s" % (self.sim.get("network", "none"), "taken over" if self.package_set else "missing"))
+        self.publish(version)
+        if not self.sim:
+            return
+        self.remember_sim()
+        # tear down connections of an earlier run of this service
+        e, r = yield k.ask(0x602, b"", 10)
+        n = r[0] if r else 0
+        for i in range(n):
+            x = r[1 + i * ((len(r) - 1) // n):]
+            if len(x) >= 4 and x[3]:
+                yield k.ask(0x601, bytes([x[2], 0]), 30)
+        # access point of this network that was used successfully last, otherwise the one from the provider list
+        apn, user, password = self.prefs.get("apn", {}).get(self.sim["network"]) or default_apn(self.sim["network"])
+        self.eps = self.sim.get("eps")
+        if apn and self.eps != apn:
+            if self.eps is not None:        # service restarted, modem still in the network with another access point
+                yield from self.radio(False)
+            yield from self.attach_apn(apn, "IPV4V6", user, password)
+        yield k.ask(0x710, b"\1")
+        yield k.ask(0x74F, struct.pack("<I", ALLOWED_MODES[self.prefs["modes"]]))
+        self.load_sms()
+        if self.prefs["enabled"]:
+            yield from self.radio(True)
+
+    def remember_sim(self):
+        if not self.package_set:
+            return
+        try:
+            os.makedirs(os.path.dirname(SIM_FILE), 0o700, exist_ok=True)
+            with open(SIM_FILE, "w") as f:
+                json.dump(self.sim, f)
+        except OSError as e:
+            log("Marker:", e)
+
+    def publish(self, version):
+        a = self.sim
+        empty = {}
+        if a:
+            self.bus.add(SIM, {"Sim": {
+                "Active": True, "SimIdentifier": a["iccid"], "Imsi": a["imsi"], "Eid": "", "OperatorIdentifier": a["network"],
+                "OperatorName": a["name"], "EmergencyNumbers": ["112", "110"], "PreferredNetworks": [], "Gid1": b"",
+                "Gid2": b"", "SimType": 0, "EsimStatus": 0, "Removability": 0}})
+        sim = SIM if a else "/"
+        self.state = DISABLED if a else -1
+        self.bus.add(MODEM, {
+            "Modem": {
+                "Sim": sim, "SimSlots": [sim], "PrimarySimSlot": 1, "Bearers": [], "SupportedCapabilities": [12],
+                "CurrentCapabilities": 12, "MaxBearers": 4, "MaxActiveBearers": 4, "MaxActiveMultiplexedBearers": 0,
+                "Manufacturer": "Samsung", "Model": "Exynos 5123", "Revision": version, "CarrierConfiguration": "",
+                "CarrierConfigurationRevision": "", "HardwareRevision": "", "DeviceIdentifier": "oriole-cpif",
+                "Device": "/sys/devices/platform/cpif", "Physdev": "/sys/devices/platform/cpif", "Drivers": ["cpif"],
+                "Plugin": "oriole", "PrimaryPort": "umts_ipc0", "Ports": [("rmnet0", 2), ("umts_ipc0", 1)], "IgnoredPorts": [],
+                "EquipmentIdentifier": self.imei, "UnlockRequired": 1, "UnlockRetries": {}, "State": self.state,
+                "StateFailedReason": 0 if a else 2, "AccessTechnologies": 0, "SignalQuality": (0, False), "OwnNumbers": [],
+                "PowerState": 3 if self.prefs["enabled"] else 2, "SupportedModes": [(2, 0), (8, 0), (10, 8)],
+                "CurrentModes": (self.prefs["modes"], 8 if self.prefs["modes"] == 10 else 0), "SupportedBands": [],
+                "CurrentBands": [], "SupportedIpFamilies": 7},
+            "Modem.Modem3gpp": {
+                "Imei": self.imei, "RegistrationState": 0, "NetworkRejection": empty, "OperatorCode": "", "OperatorName": "",
+                "EnabledFacilityLocks": 0, "SubscriptionState": 0, "EpsUeModeOperation": 0, "Pco": [], "InitialEpsBearer": "/",
+                "InitialEpsBearerSettings": empty, "PacketServiceState": 0, "Nr5gRegistrationSettings": empty},
+            "Modem.Simple": {},
+            "Modem.Messaging": {"Messages": [], "SupportedStorages": [2], "DefaultStorage": 2},
+            "Modem.Voice": {"Calls": [], "EmergencyOnly": False},
+            "Modem.Signal": {"Rate": 0, "RssiThreshold": 0, "ErrorRateThreshold": False, "Cdma": empty, "Evdo": empty,
+                             "Gsm": empty, "Umts": empty, "Lte": empty, "Nr5g": empty}})
+
+    # ---- Indications of the modem ----
+    def indication(self, mid, b):
+        if mid in (0x10C, 0x10D, ims.SMS_NEW, ims.SMS_REPORT) and len(b) >= 10:
+            path = sit.save("sms", b)
+            log("SMS indication%s saved, %d bytes" % (" (IMS)" if mid >> 8 == 0xD else "", len(b)))
+            self.tpid.append((ims.SMS_OK if mid >> 8 == 0xD else 0x102, b[8]))
+            run_flow(self.acknowledge())
+            self.sms_file(path)
+        elif mid >> 8 == 1:
+            sit.save("sms-%04x" % mid, b)
+        elif mid == 0x4602 and len(b) >= 0xB6:
+            self.sim_info(b)
+        elif mid == 0x4601 and len(b) >= 9:
+            self.package_set = b[8] == 1
+        elif mid == 0x802 and len(b) >= 12:
+            on = b[8] == 2
+            self.bus.set(MODEM, "Modem", PowerState=3 if on else 2)
+            self.schedule_net()
+        elif mid == 0x70E:
+            self.schedule_net()
+        elif mid == 0x906:      # same data as the answer to 0x0900, comes about every second
+            if self.reg[0] in (1, 5) and MODEM in self.bus.objects:
+                self.set_signal(*parse_signal(b[8:]))
+            else:
+                self.schedule_net()
+        elif mid == 0x604:
+            self.data_calls(b)
+        elif mid == ims.REGISTERED:
+            self.ims_indication(b[8:])
+        elif mid == ims.RING:
+            r = ims.ringing(b[8:])
+            if r:
+                self.call_indication(r[0], 3, r[1])
+        elif mid == ims.VOICE_BANDWIDTH and len(b) >= 9:
+            self.band = {0: 8000, 1: 16000, 8: 32000, 9: 48000}.get(b[8], 0)
+            log("Voice bandwidth %d (id %d, kind %d)" % (self.band, b[8], b[9] if len(b) > 9 else -1))
+            for p in self.calls if self.band else ():
+                if self.bus.get(p, "Call", "State") in (1, 2, 3, 4, 5, 6):
+                    self.bus.set(p, "Call", AudioFormat={"encoding": GLib.Variant("s", "pcm"), "resolution": GLib.Variant("s", "s16le"),
+                                                         "rate": GLib.Variant("u", self.band)})
+        elif mid == ims.STATUS:
+            r = ims.status(b[8:])
+            if r and r["state"]:
+                self.call_indication(r["nr"], r["state"], r["remote"], r["reason"])
+        if os.environ.get("MODEM_TRACE"):
+            log("%s Indication 0x%04x, %d bytes" % (time.strftime("%H:%M:%S"), mid, len(b)))
+
+    def sim_info(self, b):
+        imsi = sit.text(b[0x21:0x31]) or sit.text(b[0x31:0x41])
+        self.sim = {"iccid": sit.text(b[0x0C:0x21]), "imsi": imsi, "network": imsi[:3 + b[0x41]], "name": sit.text(b[0x42:0x53])}
+        m = sit.manifest(self.sim["network"], self.sim["name"], "", "", imsi) if imsi else None
+        if not m:
+            log("no carrier package for", self.sim["network"])
+            return
+        h = bytes.fromhex(m[2])
+
+        def set_package():
+            e, _ = yield self.channel.ask(0x4600, struct.pack("<I256sI256s", len(sit.CARRIER_PATH), sit.CARRIER_PATH, len(h), h))
+            log("Carrier package %s: error %s" % (m[2][:8], e))
+        run_flow(set_package())
+
+    # ---- Network ----
+    def set_state(self, new):
+        if new != self.state and MODEM in self.bus.objects:
+            old, self.state = self.state, new
+            self.bus.set(MODEM, "Modem", State=new)
+            self.bus.emit(MODEM, "Modem", "StateChanged", "(iiu)", old, new, 1)
+            log("State %d -> %d" % (old, new))
+
+    def update_state(self):
+        if any(x["connected"] for x in self.bearers.values()):
+            self.set_state(CONNECTED)
+        elif any(x["connecting"] for x in self.bearers.values()):
+            self.set_state(CONNECTING)
+        elif self.bus.get(MODEM, "Modem", "PowerState") != 3:
+            self.set_state(DISABLED)
+        else:
+            self.set_state(REGISTERED if self.reg[0] in (1, 5) else SEARCHING if self.reg[0] == 2 else ENABLED)
+
+    def tick(self):
+        if self.channel and MODEM in self.bus.objects and self.sim and self.state > DISABLED:
+            self.schedule_net()
+        now = time.time()
+        for d in (SMS_DIR + "/archive", SMS_DIR + "/archiv"):
+            for f in glob.glob(d + "/*"):
+                if now - os.path.getmtime(f) > 30 * 86400:
+                    os.unlink(f)
+        return True
+
+    def schedule_net(self):
+        """after indications collect briefly, then query everything once"""
+        if self.net_scheduled or MODEM not in self.bus.objects or not self.sim:
+            return
+        self.net_scheduled = True
+
+        def run():
+            run_flow(self.read_net(), lambda w, f: setattr(self, "net_scheduled", False))
+            return False
+        GLib.timeout_add(400, run)
+
+    def read_net(self):
+        k = self.channel
+        e, d = yield k.ask(0x701, b"", 10)
+        e2, s = yield k.ask(0x700, b"", 10)
+        if self.channel is not k or not d or not s:
+            return
+        # 0 not registered, 1 home network, 2 searching, 3 denied, 4 unknown, 5 roaming: like MMModem3gppRegistrationState
+        best = d[0] % 10 if d[0] % 10 in (1, 5) else s[0] % 10
+        rat = d[3] if d[0] % 10 in (1, 5) else s[2]
+        new = (best, TECHNOLOGY.get(rat, 0) if best in (1, 5) else 0)
+        if new != self.reg:
+            log("Network: %s, radio technology %d, rejection %d/%d" % (sit.REG.get(best, best), rat, s[1], d[1]))
+        self.reg = new
+        plmn = name = ""
+        lte, gsm, q = {}, {}, (0, True)
+        if best in (1, 5):
+            e, o = yield k.ask(0x702, b"", 10)
+            if len(o) > 0x46:
+                plmn = o[:6].replace(b"#", b"\0").split(b"\0")[0].decode("latin1")
+                name = sit.text(o[0x26:0x66]) or sit.text(o[6:0x26])
+            e, g = yield k.ask(0x900, b"", 10)
+            q, lte, gsm = parse_signal(g)
+        if self.channel is not k:
+            return
+        self.bus.set(MODEM, "Modem.Modem3gpp", RegistrationState=best, OperatorCode=plmn, OperatorName=name,
+                     PacketServiceState=2 if d[0] % 10 in (1, 5) else 1)
+        self.bus.set(MODEM, "Modem", AccessTechnologies=self.reg[1])
+        self.set_signal(q, lte, gsm)
+        self.update_state()
+        if self.ims_state == "off" and best in (1, 5) and self.reg[1] == 1 << 14 and self.prefs.get("ims", True):
+            run_flow(self.ims_start(), lambda w, f: self.ims_failed(str(f)) if f else None)
+
+    def set_signal(self, q, lte, gsm):
+        self.bus.set(MODEM, "Modem", SignalQuality=q)
+        self.bus.set(MODEM, "Modem.Signal", Lte=lte, Gsm=gsm)
+
+    # ---- IMS ----
+    def ims_start(self):
+        """Data connection -> stack -> voice operation -> device identification -> addresses; afterwards the modem registers itself"""
+        self.ims_run += 1
+        run_nr, k, self.ims_state = self.ims_run, self.channel, "starting"
+
+        def ask(what, mid, data=b"", seconds=15):
+            e, r = yield k.ask(mid, data, seconds)
+            if run_nr != self.ims_run:
+                raise ModemError("Core.Aborted", "superseded")
+            if e != 0:
+                raise ModemError("Core.Failed", "%s: error %s" % (what, e))
+            return r
+        # clear a leftover of the previous run, otherwise no new registration indication comes
+        yield k.ask(ims.DEL_PDN, bytes([1, 2, 0]), 10)
+        yield k.ask(ims.STACK_STOP, bytes([1, 1]), 10)
+        e = ims.entry((yield from ask("List", ims.LIST)), ims.CID)
+        if not e:
+            r = yield from ask("IMS connection", ims.SETUP, ims.data_call(ims.CID, "ims", 3, 1, 3), 60)
+            if len(r) >= 2 and struct.unpack_from("<H", r)[0]:
+                raise ModemError("Core.Failed", "IMS connection rejected, reason %d" % struct.unpack_from("<H", r)[0])
+            e = ims.entry((yield from ask("List", ims.LIST)), ims.CID)
+        p = ims.pdn(e) if e else None
+        if not p:
+            raise ModemError("Core.Failed", "IMS connection without address or P-CSCF")
+        log("IMS: data connection is up, P-CSCF %d+%d" % (len(p["p4"]), len(p["p6"])))
+        yield from ask("STACK_START", ims.STACK_START, bytes([1, 1]))
+        yield from ask("Voice operation", ims.VOICE_OP, struct.pack("<I", 1))
+        for i, m in enumerate(ims.menu("Google", "Pixel 6", BUILD, "oriole", "17", "Google/Pixel 6 " + BUILD)):
+            yield from ask("Device identification %d" % (i + 1), ims.HIDDEN_MENU, m)
+        yield from ask("ADD_PDN", ims.ADD_PDN, ims.add_pdn(p), 20)
+        for _ in range(60):
+            if self.ims_state == "on" or run_nr != self.ims_run:
+                return
+            yield wait(1)
+        raise ModemError("Core.Failed", "no registration after 60 s")
+
+    def ims_failed(self, text):
+        if text == "superseded" or not self.channel:
+            return
+        self.ims_run += 1
+        self.ims_pause = min(600, self.ims_pause * 2 or 30)
+        self.ims_state = "waiting"
+        log("IMS: %s; new attempt in %d s" % (text, self.ims_pause))
+        nr = self.ims_run
+
+        def again():
+            if nr == self.ims_run and self.ims_state == "waiting":
+                self.ims_state = "off"
+                self.schedule_net()
+            return False
+        GLib.timeout_add_seconds(self.ims_pause, again)
+
+    def ims_indication(self, d):
+        """u8 state (1 deregistered, 2 registered, 3 restricted), u8 capabilities, u32 mask, u16 SIP status ..."""
+        if len(d) < 8:
+            return
+        status = struct.unpack_from("<H", d, 6)[0]
+        if d[0] in (2, 3):
+            if self.ims_state != "on":
+                log("IMS: registered%s, capabilities %d" % (" (restricted)" if d[0] == 3 else "", d[1]))
+            self.ims_state, self.ims_pause = "on", 0
+        elif d[0] == 1 and (self.ims_state == "on" or (self.ims_state == "starting" and status)):
+            self.ims_failed("%s, status %d" % ("deregistered" if self.ims_state == "on" else "registration rejected", status))
+
+    def radio(self, on):
+        e, _ = yield self.channel.ask(0x800, struct.pack("<IBB", 2 if on else 1, 0, 0), 40)
+        if e == 2:      # already switched that way. Asking 0x0801 first does not help: in flight mode (AT+CFUN=4) it says "on"
+            log("Radio was already %s" % ("on" if on else "off"))
+        elif e != 0:
+            raise ModemError("Core.Failed", "Switching radio: error %s" % e)
+        self.bus.set(MODEM, "Modem", PowerState=3 if on else 2)
+        if not on:
+            self.reg = (0, 0)
+            self.ims_state = "off"
+            self.ims_run += 1
+            for p in list(self.bearers):
+                self.disconnected(p)
+        self.update_state()
+        self.schedule_net()
+
+    def attach_apn(self, apn, kind, user, password):
+        e, _ = yield self.channel.ask(0x603, sit.apn([apn, kind, user, password]))
+        log("Attach APN %s: error %s" % (apn, e))
+        self.eps = self.sim["eps"] = apn
+        self.remember_sim()
+
+    # ---- Data connections ----
+    def new_bearer(self, e):
+        apn = e.get("apn", "")
+        ip_type = {1: "IP", 2: "IPV6", 4: "IPV4V6", 3: "IPV4V6"}.get(e.get("ip-type", 4), "IPV4V6")
+        # cid 1 belongs to the attach APN, cid 2 to IMS
+        used = {x["cid"] for x in self.bearers.values()}
+        cid = 1 if apn == self.eps and 1 not in used else next(c for c in range(3, 8) if c not in used)
+        self.counter["Bearer"] += 1
+        p = "%s/Bearer/%d" % (ROOT, self.counter["Bearer"] - 1)
+        self.bearers[p] = {"cid": cid, "apn": apn, "ip_type": ip_type, "user": e.get("user", ""), "password": e.get("password", ""),
+                           "connected": False, "connecting": False, "run": 0}
+        props = {k: GLib.Variant("s", e[k]) for k in ("apn", "user", "password") if k in e}
+        props["ip-type"] = GLib.Variant("u", e.get("ip-type", 4))
+        self.bus.add(p, {"Bearer": {
+            "Interface": "", "Connected": False, "ConnectionError": ("", ""), "DisconnectRequest": False, "Suspended": False,
+            "Multiplexed": False, "Ip4Config": {}, "Ip6Config": {}, "Stats": {}, "ReloadStatsSupported": False, "IpTimeout": 20,
+            "BearerType": 1, "ProfileId": -1, "Properties": props}})
+        self.bus.set(MODEM, "Modem", Bearers=list(self.bearers))
+        return p
+
+    def connect(self, p):
+        b = self.bearers[p]
+        if b["connected"]:
+            return
+        b["connecting"] = True
+        b["run"] += 1
+        self.update_state()
+        try:
+            e, r = yield self.channel.ask(0x600, ims.data_call(
+                b["cid"], b["apn"], {"IP": 1, "IPV6": 2, "IPV4V6": 3}[b["ip_type"]], user=b["user"], password=b["password"],
+                auth=3 if b["user"] else 0), 60)
+            if e != 0 or len(r) < 0x84:
+                raise ModemError("MobileEquipment.Unknown", "Connection rejected (error %s)" % e)
+            v = parse_data_call(r)
+            if v["status"] or not (v["v4"] or v["v6"]):
+                self.bus.set(p, "Bearer", ConnectionError=(ERRORS + "MobileEquipment.Unknown", "Reason %d" % v["status"]))
+                raise ModemError("MobileEquipment.Unknown", "Connection rejected (reason %d)" % v["status"])
+            b["cid"] = v["cid"]
+            dev = "rmnet%d" % (v["cid"] - 1)
+            mtu = v["mtu"] if 1280 <= v["mtu"] <= 1500 else 1500
+            run_cmd("nft", "-f", "-", input=sit.GUARD_RULES)      # first the block against access from outside, then the interface
+            run_cmd("ip", "link", "set", dev, "up", "mtu", str(mtu))
+            V = GLib.Variant
+            ip4, ip6 = {"method": V("u", 0)}, {"method": V("u", 0)}
+            if v["v4"]:
+                ip4 = {"method": V("u", 2), "address": V("s", v["v4"]), "prefix": V("u", 32), "mtu": V("u", mtu)}
+                ip4.update({"dns%d" % (i + 1): V("s", x) for i, x in enumerate(v["dns4"])})
+            if v["v6"]:
+                # NetworkManager insists on a gateway; rmnet is point to point without neighbor discovery, any fe80:: works
+                ip6 = {"method": V("u", 2), "address": V("s", v["v6"]), "prefix": V("u", 64), "gateway": V("s", "fe80::1"),
+                       "mtu": V("u", mtu)}
+                ip6.update({"dns%d" % (i + 1): V("s", x) for i, x in enumerate(v["dns6"])})
+            b["connected"] = True
+            if len(self.bearers) == 1:
+                self.prefs.setdefault("apn", {})[self.sim["network"]] = [b["apn"], b["user"], b["password"]]
+                self.save_prefs()
+            self.bus.set(p, "Bearer", Interface=dev, Connected=True, ConnectionError=("", ""), Ip4Config=ip4, Ip6Config=ip6)
+            log("connected: %s, %s" % (dev, " and ".join(x for x in ("IPv4", "IPv6") if v["v" + x[-1]])))
+        finally:
+            b["connecting"] = False
+            self.update_state()
+
+    def net_down(self, cid):
+        if not TEST_BUS:
+            dev = "rmnet%d" % (cid - 1)
+            subprocess.run(["ip", "addr", "flush", "dev", dev], capture_output=True)
+            subprocess.run(["ip", "link", "set", dev, "down"], capture_output=True)
+
+    def disconnected(self, p):
+        b = self.bearers.get(p)
+        if b and b["connected"]:
+            b["connected"] = False
+            self.net_down(b["cid"])
+            self.bus.set(p, "Bearer", Connected=False, Interface="", Ip4Config={}, Ip6Config={})
+            log("Connection %d disconnected" % b["cid"])
+
+    def disconnect(self, p):
+        b = self.bearers.get(p)
+        if b and b["connected"]:
+            run = b["run"]
+            yield self.channel.ask(0x601, bytes([b["cid"], 0]), 30)
+            # If the answer is missing, it has often been reconnected already (0x0604 came first): do not tear this one down
+            if b["run"] == run:
+                self.disconnected(p)
+                self.update_state()
+
+    def data_calls(self, b):
+        """0x0604: the list of data connections changed (count, then entries of equal length)"""
+        n = b[8]
+        length = (len(b) - 9) // n if n else 0
+        active = set()
+        for i in range(n):
+            e = b[9 + i * length:9 + (i + 1) * length]
+            if len(e) >= 4 and e[3] != 0:
+                active.add(e[2])
+        for p, x in list(self.bearers.items()):
+            if x["connected"] and x["cid"] not in active:
+                self.disconnected(p)
+        if self.ims_state == "on" and ims.CID not in active:
+            self.ims_failed("data connection torn down")
+        self.update_state()
+
+    # ---- Calls (over IMS) ----
+    def new_call(self, number, direction, nr=None):
+        self.counter["Call"] += 1
+        p = "%s/Call/%d" % (ROOT, self.counter["Call"] - 1)
+        self.calls[p] = {"nr": nr}
+        self.bus.add(p, {"Call": {"State": 0, "StateReason": 0, "Direction": direction, "Number": number, "Multiparty": False,
+                                  "AudioPort": "", "AudioFormat": {}, "DtmfToneDuration": 100}})
+        self.bus.set(MODEM, "Modem.Voice", Calls=list(self.calls))
+        return p
+
+    def call_state(self, p, new, reason=0):
+        old = self.bus.get(p, "Call", "State")
+        if old != new:
+            self.bus.set(p, "Call", State=new, StateReason=reason)
+            self.bus.emit(p, "Call", "StateChanged", "(iiu)", old, new, reason)
+            log("Call %s: %d -> %d" % (p.rsplit("/", 1)[1], old, new))
+
+    def call_indication(self, nr, state, remote="", end=0):
+        """Indication of the modem: 1 dialing, 2 ringing there, 3 ringing here, 4 talking, 5 held, 6 call waiting, 7 ended"""
+        p = next((p for p, x in self.calls.items() if x["nr"] == nr), None)
+        if not p and state not in (3, 6):     # call just dialed whose number we do not know yet
+            p = next((p for p, x in self.calls.items() if x["nr"] is None and self.bus.get(p, "Call", "State") == 1), None)
+            if p:
+                self.calls[p]["nr"] = nr
+        if not p:
+            if state == 7:
+                return
+            p = self.new_call(remote, 1 if state in (3, 6) else 2, nr)
+            self.call_state(p, state, 2 if state in (3, 6) else 1)
+            self.bus.emit(MODEM, "Modem.Voice", "CallAdded", "(o)", p)
+        elif remote and not self.bus.get(p, "Call", "Number"):
+            self.bus.set(p, "Call", Number=remote)
+        # reasons like MMCallStateReason: 1 outgoing started, 2 incoming new, 3 accepted, 4 terminated, 5 refused or busy
+        self.call_state(p, state, {1: 1, 2: 1, 3: 2, 4: 3, 6: 2, 7: 4}.get(state, 0))
+        if state == 7:
+            log("Call ended, reason %d" % end)
+            self.calls[p]["nr"] = -1
+        self.update_audio()
+
+    def update_audio(self):
+        """Modem side of the audio while dialing or talking; the phone side is set by call_audio.py (oriole-call-audio)"""
+        on = any(self.bus.get(p, "Call", "State") in (1, 2, 4, 5) for p in self.calls)
+        if on != self.audio_on and self.channel:
+            self.audio_on = on
+
+            def run():
+                yield self.channel.ask(ims.AUDIO_CLOCK, bytes([on]), 10)
+                if on:
+                    yield self.channel.ask(ims.AUDIO_PATH, struct.pack("<I", 1), 10)
+                    yield self.channel.ask(ims.MUTE, struct.pack("<I", 0), 10)
+            run_flow(run())
+
+    def m_Voice_ListCalls(self, path):
+        return list(self.calls)
+
+    def m_Voice_CreateCall(self, path, e):
+        n = re.sub(r"[\s()/.-]", "", e.get("number", ""))
+        if not re.fullmatch(r"\+?[0-9*#]{1,40}", n):
+            raise ModemError("Core.InvalidArgs", "Phone number")
+        p = self.new_call(n, 2)
+        self.bus.emit(MODEM, "Modem.Voice", "CallAdded", "(o)", p)    # GNOME Calls dials only after this signal
+        return p
+
+    def m_Voice_DeleteCall(self, path, p):
+        if p not in self.calls:
+            raise ModemError("Core.NotFound", "unknown")
+        if self.bus.get(p, "Call", "State") in (1, 2, 3, 4, 5, 6):
+            yield from self.m_Call_Hangup(p)
+        self.calls.pop(p, None)
+        self.bus.remove(p)
+        self.bus.set(MODEM, "Modem.Voice", Calls=list(self.calls))
+        self.bus.emit(MODEM, "Modem.Voice", "CallDeleted", "(o)", p)
+        self.update_audio()
+
+    def m_Voice_HangupAll(self, path):
+        for p in list(self.calls):
+            if self.bus.get(p, "Call", "State") in (1, 2, 3, 4, 5, 6):
+                yield from self.m_Call_Hangup(p)
+
+    def m_Call_Start(self, p):
+        self.need_sim()
+        if self.bus.get(p, "Call", "State") != 0:
+            raise ModemError("Core.WrongState", "already started")
+        if self.ims_state != "on":
+            raise ModemError("Core.Retry", "not yet registered for calls (IMS)")
+        self.call_state(p, 1, 1)
+        self.update_audio()
+        e, _ = yield self.channel.ask(ims.DIAL, ims.dial(self.bus.get(p, "Call", "Number")), 60)
+        if e != 0:
+            self.call_state(p, 7, 6)
+            self.update_audio()
+            raise ModemError("Core.Failed", "Dialing: error %s" % e)
+
+    def m_Call_Accept(self, p):
+        if self.bus.get(p, "Call", "State") not in (3, 6):
+            raise ModemError("Core.WrongState", "not ringing")
+        e, _ = yield self.channel.ask(ims.ANSWER, ims.answer(), 15)
+        if e != 0:
+            raise ModemError("Core.Failed", "Accepting: error %s" % e)
+
+    def m_Call_Hangup(self, p):
+        z, nr = self.bus.get(p, "Call", "State"), self.calls[p]["nr"]
+        if z in (0, 7):
+            return
+        log("Call %s: hangup requested" % p.rsplit("/", 1)[1])
+        e, _ = yield self.channel.ask(ims.HANGUP, ims.hangup(nr or 0, z in (3, 6)), 15)
+        if e != 0:
+            raise ModemError("Core.Failed", "Hanging up: error %s" % e)
+
+    def m_Call_SendDtmf(self, p, digits):
+        if self.bus.get(p, "Call", "State") != 4:
+            raise ModemError("Core.WrongState", "no call in progress")
+        for z in digits:
+            if z not in "0123456789*#ABCD":
+                raise ModemError("Core.InvalidArgs", "Tone")
+            yield self.channel.ask(ims.DTMF, ims.tone(self.calls[p]["nr"] or 0, z), 10)
+            yield wait(0.15)
+
+    # ---- SMS ----
+    def acknowledge(self):
+        while self.tpid:
+            nr, t = self.tpid.pop(0)
+            e, _ = yield self.channel.ask(nr, struct.pack("<IBI", 1, t, 0), 10)
+            log("SMS acknowledged: error %s" % e)
+
+    def load_sms(self):
+        for n in sorted(x for x in os.listdir(SMS_DIR) if re.fullmatch(r"sms-\d+\.bin", x)):
+            self.sms_file(os.path.join(SMS_DIR, n), quiet=True)
+
+    def archive(self, files):
+        for d in files:
+            try:
+                os.rename(d, os.path.join(SMS_DIR, "archive", os.path.basename(d)))
+            except OSError as e:
+                log("Archive:", e)
+
+    def sms_file(self, path, quiet=False):
+        if MODEM not in self.bus.objects:
+            return      # it is saved, load_sms() fetches it
+        try:
+            with open(path, "rb") as f:
+                b = f.read()
+            m = sms.read(b[10:10 + b[9]])
+        except (OSError, ValueError, IndexError) as e:
+            log("SMS not readable (%s), kept in %s" % (e, os.path.basename(path)))
+            return
+        if m["kind"] == "report":
+            for p, x in self.sms.items():
+                if x.get("ref") == m["ref"]:
+                    self.bus.set(p, "Sms", DeliveryState=m["status"], DischargeTimestamp=m["delivered"] or "")
+            self.archive([path])
+            return
+        if m["silent"] or m["port"] not in (None, 2948):     # 2948 = notification about an MMS, for mmsd
+            log("technical SMS (not for humans) to the archive")
+            self.archive([path])
+            return
+        files, text, data = [path], m["text"], m["data"] or b""
+        if m["part"]:
+            g = self.parts.setdefault((m["from"],) + m["part"][:2], {})
+            g[m["part"][2]] = (path, text, data)
+            if len(g) < m["part"][1]:
+                return
+            del self.parts[(m["from"],) + m["part"][:2]]
+            g = [g[i] for i in sorted(g)]
+            files, text, data = [x[0] for x in g], "".join(x[1] for x in g), b"".join(x[2] for x in g)
+        p = self.new_sms({"State": 3, "PduType": 1, "Number": m["from"], "Text": text, "Data": data, "Timestamp": m["time"] or ""},
+                         {"files": files})
+        self.bus.emit(MODEM, "Modem.Messaging", "Added", "(ob)", p, not quiet)
+
+    def deleted_by(self, v, sender, p):
+        """Who deletes an SMS? Chatty deletes it as soon as it has taken it over. If it is terminated shortly after (switch from
+        the login screen to the session, 2026-12-16), the SMS is lost there: then we offer it once more."""
+        files = list(self.sms.get(p, {}).get("files", ()))
+
+        def gone(c, s, pf, i, n, a):
+            v.signal_unsubscribe(sub[0])
+            if sub[1] and time.monotonic() - started < 60:
+                log("App terminated right after fetching, SMS is offered again")
+                for d in files:
+                    try:
+                        os.rename(os.path.join(SMS_DIR, "archive", os.path.basename(d)), d)
+                    except OSError as e:
+                        log("Restoring:", e)
+                        continue
+                    self.sms_file(d)
+
+        def who(q, res):
+            name = "?"
+            try:
+                with open("/proc/%d/comm" % q.call_finish(res).unpack()[0]) as f:
+                    name = f.read().strip()
+            except (GLib.Error, OSError):
+                pass
+            log("SMS deleted by", name)
+            if name in APPS and files:
+                sub[1] = True
+                GLib.timeout_add_seconds(61, lambda: (v.signal_unsubscribe(sub[0]), False)[1])
+            else:
+                v.signal_unsubscribe(sub[0])
+        started, sub = time.monotonic(), [0, False]
+        sub[0] = v.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged", "/org/freedesktop/DBus",
+                                    sender, Gio.DBusSignalFlags.NONE,
+                                    lambda *x: gone(*x) if not x[5].unpack()[2] else None)
+        v.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetConnectionUnixProcessID",
+               GLib.Variant("(s)", (sender,)), GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, -1, None, who)
+
+    def new_sms(self, values, internal):
+        self.counter["SMS"] += 1
+        p = "%s/SMS/%d" % (ROOT, self.counter["SMS"] - 1)
+        e = {"State": 0, "PduType": 0, "Number": "", "Text": "", "Data": b"", "SMSC": "", "Validity": (0, GLib.Variant("u", 0)),
+             "Class": -1, "TeleserviceId": 0, "ServiceCategory": 0, "DeliveryReportRequest": False, "MessageReference": 0,
+             "Timestamp": "", "DischargeTimestamp": "", "DeliveryState": 0x100, "Storage": 2}
+        e.update(values)
+        self.sms[p] = internal
+        self.bus.add(p, {"Sms": e})
+        self.bus.set(MODEM, "Modem.Messaging", Messages=list(self.sms))
+        return p
+
+    # ---- Methods ----
+    def m_Root_ScanDevices(self, path):
+        return None
+
+    def m_Root_SetLogging(self, path, level):
+        return None
+
+    def m_Root_InhibitDevice(self, path, uid, on):
+        return None
+
+    def need_sim(self):
+        if not self.channel or not self.sim:
+            raise ModemError("Core.WrongState", "no SIM")
+
+    def m_Modem_Enable(self, path, on):
+        self.need_sim()
+        self.prefs["enabled"] = on
+        self.save_prefs()
+        if on != (self.bus.get(MODEM, "Modem", "PowerState") == 3):
+            yield from self.radio(on)
+
+    def m_Modem_SetPowerState(self, path, state):
+        yield from self.m_Modem_Enable(path, state == 3)
+
+    def m_Modem_SetCurrentModes(self, path, modes):
+        self.need_sim()
+        if modes[0] not in ALLOWED_MODES:
+            raise ModemError("Core.Unsupported", "Network type")
+        e, _ = yield self.channel.ask(0x74F, struct.pack("<I", ALLOWED_MODES[modes[0]]))
+        if e:
+            raise ModemError("Core.Failed", "Error %s" % e)
+        self.prefs["modes"] = modes[0]
+        self.save_prefs()
+        self.bus.set(MODEM, "Modem", CurrentModes=(modes[0], 8 if modes[0] == 10 else 0))
+
+    def m_Modem_ListBearers(self, path):
+        return list(self.bearers)
+
+    def m_Modem_CreateBearer(self, path, e):
+        self.need_sim()
+        if len(self.bearers) >= 4:
+            raise ModemError("Core.TooMany", "at most 4 connections")
+        return self.new_bearer(e)
+
+    def m_Modem_DeleteBearer(self, path, p):
+        if p not in self.bearers:
+            raise ModemError("Core.NotFound", "unknown")
+        yield from self.disconnect(p)
+        self.bus.remove(p)
+        self.bearers.pop(p, None)
+        self.bus.set(MODEM, "Modem", Bearers=list(self.bearers))
+
+    def m_Bearer_Connect(self, path):
+        yield from self.connect(path)
+
+    def m_Bearer_Disconnect(self, path):
+        yield from self.disconnect(path)
+
+    def m_Simple_Connect(self, path, e):
+        self.need_sim()
+        if self.bus.get(MODEM, "Modem", "PowerState") != 3:
+            yield from self.m_Modem_Enable(path, True)
+        for _ in range(60):
+            if self.reg[0] in (1, 5):
+                break
+            yield wait(1)
+        else:
+            raise ModemError("Core.Timeout", "not registered in the network")
+        if self.reg[0] == 5 and e.get("allow-roaming") is False:
+            raise ModemError("MobileEquipment.NetworkNotAllowed", "Roaming not allowed")
+        p = next((p for p, x in self.bearers.items() if x["apn"] == e.get("apn", "")), None)
+        if not p:
+            free = next((p for p, x in self.bearers.items() if not x["connected"] and not x["connecting"]), None)
+            if free:
+                yield from self.m_Modem_DeleteBearer(MODEM, free)
+            p = self.m_Modem_CreateBearer(MODEM, e)
+        yield from self.connect(p)
+        return p
+
+    def m_Simple_Disconnect(self, path, p):
+        for x in list(self.bearers) if p == "/" else [p]:
+            yield from self.disconnect(x)
+
+    def m_Simple_GetStatus(self, path):
+        g = lambda n: self.bus.get(MODEM, "Modem", n)  # noqa: E731
+        h = lambda n: self.bus.get(MODEM, "Modem.Modem3gpp", n)  # noqa: E731
+        return {"state": GLib.Variant("u", max(0, self.state)), "signal-quality": GLib.Variant("(ub)", g("SignalQuality")),
+                "access-technologies": GLib.Variant("u", g("AccessTechnologies")), "current-bands": GLib.Variant("au", []),
+                "m3gpp-registration-state": GLib.Variant("u", h("RegistrationState")),
+                "m3gpp-operator-code": GLib.Variant("s", h("OperatorCode")),
+                "m3gpp-operator-name": GLib.Variant("s", h("OperatorName"))}
+
+    def m_Signal_Setup(self, path, rate):
+        self.bus.set(MODEM, "Modem.Signal", Rate=rate)
+        self.schedule_net()
+
+    def m_Signal_SetupThresholds(self, path, e):
+        return None
+
+    def m_Messaging_List(self, path):
+        return list(self.sms)
+
+    def m_Messaging_SetDefaultStorage(self, path, s):
+        return None
+
+    def m_Messaging_Create(self, path, e):
+        if not e.get("number") or not e.get("text"):
+            raise ModemError("Core.InvalidArgs", "Number and text required")
+        try:
+            sms.write(e["number"], e["text"])
+        except ValueError as f:
+            raise ModemError("Core.InvalidArgs", str(f))
+        return self.new_sms({"PduType": 2, "Number": e["number"], "Text": e["text"],
+                             "DeliveryReportRequest": bool(e.get("delivery-report-request", False))}, {"files": []})
+
+    def m_Messaging_Delete(self, path, p):
+        if p not in self.sms:
+            raise ModemError("Core.NotFound", "unknown")
+        self.archive(self.sms.pop(p)["files"])
+        self.bus.remove(p)
+        self.bus.set(MODEM, "Modem.Messaging", Messages=list(self.sms))
+        self.bus.emit(MODEM, "Modem.Messaging", "Deleted", "(o)", p)
+
+    def m_Sms_Store(self, path, s):
+        return None
+
+    def m_Sms_Send(self, path):
+        self.need_sim()
+        g = lambda n: self.bus.get(path, "Sms", n)  # noqa: E731
+        if g("PduType") != 2 or g("State") not in (0, 1):
+            raise ModemError("Core.WrongState", "already sent or received")
+        self.bus.set(path, "Sms", State=4)
+        try:
+            # without an SMS center the modem reports "sent", but the SMS is lost
+            e, z = yield self.channel.ask(0x108)
+            if e != 0 or len(z) < 3 or not 2 <= z[0] <= 12:
+                raise ModemError("Core.Failed", "no SMS center in the SIM")
+            for p in sms.write(g("Number"), g("Text"), time.time_ns() // 1000000 & 255, g("DeliveryReportRequest")):
+                d = bytearray(0x10F)
+                d[13:14 + z[0]] = z[:1 + z[0]]
+                d[26] = len(p)
+                d[27:27 + len(p)] = p
+                e = None
+                if self.ims_state == "on":      # like Android: over IMS as long as we are registered there
+                    e, r = yield self.channel.ask(ims.SMS_SEND, bytes(d[13:]) + b"\0\0", 60)
+                    if e == 0 and len(r) >= 253 and struct.unpack_from("<I", r, 249)[0]:
+                        log("SMS rejected over IMS (reason %d)" % struct.unpack_from("<I", r, 249)[0])
+                        e = None
+                if e != 0:
+                    e, r = yield self.channel.ask(0x100, bytes(d[12:]), 60)
+                if e != 0:
+                    raise ModemError("MobileEquipment.Unknown", "SMS not sent (error %s)" % e)
+                self.sms[path]["ref"] = r[0] if r else 0
+                self.bus.set(path, "Sms", MessageReference=self.sms[path]["ref"])
+            self.bus.set(path, "Sms", State=5)
+            log("SMS sent")
+        except Exception:
+            self.bus.set(path, "Sms", State=0)
+            raise
+
+
+def main():
+    os.umask(0o077)
+    sit.SMS_DIR = SMS_DIR
+    v = Gio.bus_get_sync(Gio.BusType.SESSION if TEST_BUS else Gio.BusType.SYSTEM)
+    loop = GLib.MainLoop()
+    global D
+    d = D = Service(v)
+    if not TEST_BUS:
+        d.register_sleep(v)
+
+    def lost(*_):
+        log("Bus name %s not obtained" % MM)
+        loop.quit()
+    Gio.bus_own_name_on_connection(v, MM, Gio.BusNameOwnerFlags.NONE, lambda *_: notify_ready(), lost)
+    for s in (signal.SIGTERM, signal.SIGINT):
+        GLibUnix.signal_add(GLib.PRIORITY_HIGH, s, loop.quit)
+    loop.run()
+    if d.channel:
+        for p in list(d.bearers):
+            d.net_down(d.bearers[p]["cid"])
+
+
+if __name__ == "__main__":
+    main()

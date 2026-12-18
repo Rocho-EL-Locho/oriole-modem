@@ -1,0 +1,103 @@
+#!/bin/sh
+# modem-env - start Android's modem programs (cbd, rfsd) isolated (telephony M.2).
+#
+#   modem-env copy              make copies of efs, efs_backup, modem_userdata, modem_a, persist (read only access)
+#   modem-env prepare           fresh working copies from the templates (before every modem start)
+#   modem-env start <command...>  run the command in the environment, e.g. /vendor/bin/cbd -d -t s5100sit ...
+#
+# The programs see ONLY copies: /dev is a tmpfs of its own without block devices, CAP_MKNOD, CAP_SYS_ADMIN
+# and CAP_SYS_RAWIO are gone, no network. The real partitions (IMEI, radio calibration) are unreachable.
+D=/var/lib/modem
+P=$(dirname "$(readlink -f "$0")")	# programs: from the package oriole-modem, otherwise next to the data (trial setup)
+[ -d $P/android ] && R=$P/android || { R=$D/android; P=$D; }
+T=$D/template	# templates (old name: $D/vorlage, read only, see tpl)
+set -e
+umask 077
+
+# Template image of a partition: new name if it exists, otherwise the old one (never written), otherwise the new name (to be created)
+tpl() {
+	if [ -s $T/$1.img ]; then echo $T/$1.img
+	elif [ -s $D/vorlage/$1.img ]; then echo $D/vorlage/$1.img
+	else echo $T/$1.img; fi
+}
+
+copy() {
+	mkdir -p $D
+	for p in efs efs_backup modem_userdata modem_a persist; do
+		[ -e $D/$p.img ] && continue
+		grep -q "$(readlink -f /dev/disk/by-partlabel/$p) " /proc/mounts && { echo "$p is mounted, aborting"; exit 1; }
+		dd if=/dev/disk/by-partlabel/$p of=$D/$p.img.new bs=1M iflag=fullblock 2>/dev/null
+		a=$(sha256sum < /dev/disk/by-partlabel/$p); b=$(sha256sum < $D/$p.img.new)
+		[ "$a" = "$b" ] || { echo "$p: copy differs"; exit 1; }
+		mv $D/$p.img.new $D/$p.img; echo "$p copied"
+	done
+}
+
+c() {
+	setpriv --bounding-set=-sys_admin,-sys_rawio,-mknod,-sys_module,-sys_boot,-sys_ptrace,-sys_time,-mac_admin,-mac_override \
+		--inh-caps=-all chroot $R /vendor/bin/env -i PATH=/vendor/bin:/system/bin \
+		LD_PRELOAD=/vendor/lib64/libprop.so "$@"
+}
+
+# Hardware identifier like the bootloader provides it for Android (androidboot.cdt_hwid, format from cbd, scan_cdt_property_data):
+# platform product stage major minor variant modem_sku modem_hw rf_sub rfid. Without it cbd reports zeros to the modem.
+cdt_hwid() {
+	p() { xxd -p /proc/device-tree/chosen/plat/$1 | cut -c$((9 - $2))-8; }
+	echo "0x$(p platform 4)$(p product 2)$(p stage 2)$(p major 4)$(p minor 2)$(p variant 2)$(p modem_sku 2)$(p modem_hw 2)$(p rf_sub 4)$(p rfid 8)"
+}
+
+inside() {
+	mount --make-rprivate /
+	mount -t tmpfs -o mode=755 dev $R/dev
+	for g in null zero full random urandom; do cp -a /dev/$g $R/dev/; done
+	mkdir -p $R/dev/socket $R/dev/block/by-name
+	for g in /dev/umts_* /dev/oem_ipc*; do [ -c "$g" ] && cp -a "$g" $R/dev/; done
+	mount -t tmpfs -o mode=755 data $R/data	# logs and crash reports only until the modem ends
+	mkdir -p $R/data/props; for p in ssrdump/coredump radio/image log/cbd/err log/rfsd slog gps; do mkdir -p $R/data/vendor/$p; done
+	mount -t proc proc $R/proc
+	mount --rbind /sys $R/sys; mount -o remount,ro,bind $R/sys
+	mount -o loop,noatime $D/efs.img $R/mnt/vendor/efs
+	mount -o loop,noatime $D/efs_backup.img $R/mnt/vendor/efs_backup
+	mount -o loop,noatime $D/modem_userdata.img $R/mnt/vendor/modem_userdata
+	mount -o loop,ro $D/modem_a.img $R/mnt/vendor/modem_img
+	mount -o loop,ro $D/persist.img $R/mnt/vendor/persist	# modem/cpsha: signature of the IMEI
+	# rfsd deletes the EFS files if it cannot open by-name/modem ("FDR case")!
+	for n in modem modem_a modem_b; do
+		: > $R/dev/block/by-name/$n; mount --bind -o ro $D/modem_a.img $R/dev/block/by-name/$n
+	done
+	# Android's properties: one file each (libprop.so), defaults from vendor/build.prop
+	while IFS= read -r z; do printf %s "${z#*=}" > "$R/data/props/${z%%=*}"; done < $P/props.default
+	printf %s "$(cdt_hwid)" > $R/data/props/ro.boot.cdt_hwid
+	python3 -I $P/logdw.py $R/dev/socket/logdw &
+	i=0; while [ ! -S $R/dev/socket/logdw ] && [ $i -lt 40 ]; do sleep 0.1; i=$((i + 1)); done
+	# ALONGSIDE="/vendor/bin/rfsd -d": another program next to it
+	[ -z "$ALONGSIDE" ] || c $ALONGSIDE &
+	c "$@" && RC=0 || RC=$?
+	echo "End: $1 rc=$RC"; sleep 0.5; kill %1 2>/dev/null || true
+	return $RC
+}
+
+# Before every modem start: create the templates (once, from the real partitions, read only), fresh copies from them.
+# What the modem writes does not survive the restart; the real data stay untouched.
+prepare() {
+	mkdir -p $T; chmod 700 $D
+	for p in efs efs_backup modem_userdata modem_a persist; do
+		[ -s "$(tpl $p)" ] && continue
+		grep -q "$(readlink -f /dev/disk/by-partlabel/$p) " /proc/mounts && { echo "$p is mounted, aborting"; exit 1; }
+		dd if=/dev/disk/by-partlabel/$p of=$T/$p.new bs=1M iflag=fullblock 2>/dev/null
+		[ "$(sha256sum < /dev/disk/by-partlabel/$p)" = "$(sha256sum < $T/$p.new)" ] || { echo "$p: copy differs"; exit 1; }
+		chmod 400 $T/$p.new; sync; mv $T/$p.new $T/$p.img
+	done
+	for p in efs efs_backup modem_userdata persist; do cat "$(tpl $p)" > $D/$p.img; done
+	cmp -s "$(tpl modem_a)" $D/modem_a.img || cat "$(tpl modem_a)" > $D/modem_a.img
+	rm -f /run/oriole-modem/sim.json
+}
+
+case $1 in
+copy) copy ;;
+prepare) prepare ;;
+start) shift; exec unshare -m -n -i -p -f --kill-child "$0" inside "$@" ;;
+inside) shift; inside "$@" ;;
+cdt) cdt_hwid ;;
+*) sed -n 2,9p "$0"; exit 2 ;;
+esac

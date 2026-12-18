@@ -1,0 +1,8 @@
+#!/usr/sbin/nft -f
+# Pixel 6: mobile data is called rmnet* here, not wwan*. Let nothing in from outside (replies are already allowed).
+
+table inet filter {
+	chain input {
+		iifname "rmnet*" drop comment "drop all connections on rmnet (Pixel 6 mobile data)"
+	}
+}

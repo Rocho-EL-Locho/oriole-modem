@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""The "speaker" and "mute" buttons during a call: callaudiod's interface in the session, passed on to oriole-call-audio.
+
+Also shows the call volume when oriole-call-audio reports a volume key.
+
+callaudiod switches PulseAudio profiles. On the Pixel 6 speech does not run through PulseAudio but in the AoC.
+"""
+from gi.repository import Gio, GLib
+
+NAME, PATH = "org.mobian_project.CallAudio", "/org/mobian_project/CallAudio"
+TARGET, TARGET_PATH = "org.oriole.Call", "/org/oriole/Call"
+INFO = Gio.DBusNodeInfo.new_for_xml(open("/usr/share/dbus-1/interfaces/" + NAME + ".xml").read()).interfaces[0]
+W = {"AudioMode": 0, "SpeakerState": 0, "MicState": 1}
+
+
+def set_props(**new):
+    new = {n: w for n, w in new.items() if W[n] != w}
+    W.update(new)
+    if new:
+        session.emit_signal(None, PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                            GLib.Variant("(sa{sv}as)", (NAME, {n: GLib.Variant("u", w) for n, w in new.items()}, [])))
+
+
+def handle(v, sender, path, iface, method, args, invocation):
+    value = args.unpack()[0]
+    if method == "SelectMode":     # oriole-call-audio switches the audio itself after the call
+        set_props(AudioMode=value)
+        invocation.return_value(GLib.Variant("(b)", (True,)))
+        return
+
+    def done(q, res):
+        try:
+            q.call_finish(res)
+            ok = True
+        except GLib.Error as e:
+            print(method, e.message, flush=True)
+            ok = False
+        if ok:
+            set_props(**({"SpeakerState": int(value)} if method == "EnableSpeaker" else {"MicState": int(not value)}))
+        invocation.return_value(GLib.Variant("(b)", (ok,)))
+    system.call(TARGET, TARGET_PATH, TARGET, {"EnableSpeaker": "Speaker", "MuteMic": "Mute"}[method], GLib.Variant("(b)", (value,)),
+                None, 0, 5000, None, done)
+
+
+def show_volume(level, maximum):
+    """Bar of the user interface: Plasma Mobile or Phosh, whichever is running"""
+    for target, path, iface, method, args in (
+            ("org.kde.plasmashell", "/org/kde/osdService", "org.kde.osdService", "volumeChanged", GLib.Variant("(i)", (round(100 * level / maximum),))),
+            ("org.gnome.Shell", "/org/gnome/Shell", "org.gnome.Shell", "ShowOSD", GLib.Variant("(a{sv})", ({
+                "icon": GLib.Variant("s", "call-start-symbolic"), "level": GLib.Variant("d", level / maximum)},)))):
+        session.call(target, path, iface, method, args, None, Gio.DBusCallFlags.NO_AUTO_START, 1000, None, None)
+
+
+def silence_ringing():
+    """Switch off the ringtone of "Calls", the call goes on"""
+    target, iface = "org.gnome.Calls", "org.gnome.Calls.Call"
+
+    def got(q, res):
+        try:
+            everything = q.call_finish(res).unpack()[0]
+        except GLib.Error as e:
+            print("Ringing:", e.message, flush=True)
+            return
+        for p, o in everything.items():
+            if iface in o:
+                session.call(target, p, iface, "Silence", None, None, Gio.DBusCallFlags.NO_AUTO_START, 2000, None, None)
+    session.call(target, "/org/gnome/Calls", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", None, None,
+                 Gio.DBusCallFlags.NO_AUTO_START, 2000, None, got)
+
+
+session, system = Gio.bus_get_sync(Gio.BusType.SESSION), Gio.bus_get_sync(Gio.BusType.SYSTEM)
+loop = GLib.MainLoop()
+session.register_object(PATH, INFO, handle, lambda v, s, p, i, n: GLib.Variant("u", W[n]), None)
+system.signal_subscribe(TARGET, TARGET, "Changed", TARGET_PATH, None, 0, lambda c, s, p, i, n, a: set_props(
+    SpeakerState=int(a.unpack()[1]), MicState=int(not a.unpack()[2])))
+system.signal_subscribe(TARGET, TARGET, "Volume", TARGET_PATH, None, 0, lambda c, s, p, i, n, a: show_volume(*a.unpack()))
+system.signal_subscribe(TARGET, TARGET, "RingingSilenced", TARGET_PATH, None, 0, lambda *_: silence_ringing())
+Gio.bus_own_name_on_connection(session, NAME, 0, None, lambda *_: loop.quit())
+loop.run()

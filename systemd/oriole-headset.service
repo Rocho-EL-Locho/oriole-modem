@@ -1,0 +1,20 @@
+[Unit]
+Description=Pixel 6: phone calls over Bluetooth (hands-free profile)
+After=bluetooth.service dbus.socket
+
+[Service]
+Type=dbus
+BusName=org.oriole.Headset
+ExecStart=/usr/bin/python3 /usr/lib/oriole-modem/oriole-headset
+Restart=on-failure
+RestartSec=5
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+# kernel switch for the voice path over PCM (mgmt)
+CapabilityBoundingSet=CAP_NET_ADMIN
+RestrictAddressFamilies=AF_UNIX AF_BLUETOOTH
+
+[Install]
+WantedBy=multi-user.target

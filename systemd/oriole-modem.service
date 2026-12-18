@@ -1,0 +1,36 @@
+[Unit]
+Description=Pixel 6: modem for the user interface (ModemManager interface)
+# ModemManager is masked by the package (/etc/systemd/system/ModemManager.service)
+Wants=oriole-modem-firmware.service
+After=multi-user.target dbus.socket polkit.service
+Before=NetworkManager-wait-online.service
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/oriole-modem/oriole-modem
+Restart=on-failure
+RestartSec=5
+UMask=0077
+RuntimeDirectory=oriole-modem
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/modem
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+NoNewPrivileges=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_OVERRIDE
+
+[Install]
+WantedBy=multi-user.target

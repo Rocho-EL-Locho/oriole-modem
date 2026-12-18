@@ -1,0 +1,23 @@
+[Unit]
+Description=Pixel 6: start the modem (Android's cbd and rfsd in an isolated environment)
+Documentation=file:///usr/lib/oriole-modem/modem-env
+# multi-user.target like the service behind it, otherwise an ordering loop
+After=multi-user.target
+ConditionKernelCommandLine=!pcie_gs101.modem=0
+
+[Service]
+ExecStartPre=/usr/sbin/modprobe cpif
+ExecStartPre=/usr/lib/oriole-modem/modem-env prepare
+Environment="ALONGSIDE=/vendor/bin/rfsd -d"
+ExecStart=/usr/lib/oriole-modem/modem-env start /vendor/bin/cbd -d -t s5100sit -P by-name/modem_a -s 2
+ExecStopPost=-/usr/bin/python3 /usr/lib/oriole-modem/cpctl.py off
+KillMode=mixed
+TimeoutStopSec=10
+Restart=on-failure
+RestartSec=20
+# messages of the Android programs: identifiers are hidden (logdw.py), but there are many lines
+LogRateLimitIntervalSec=30
+LogRateLimitBurst=400
+
+[Install]
+WantedBy=multi-user.target

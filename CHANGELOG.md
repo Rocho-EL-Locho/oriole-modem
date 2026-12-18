@@ -1,0 +1,50 @@
+# Changelog
+
+## 1.0.0 (2026-12-18)
+
+First release as a separate repository. The telephony services moved out of the package `modem-google-oriole` (package release r12)
+and were translated to English: code comments, log messages, file, service, function, D-Bus and command line names. Behaviour is
+unchanged; the only logic additions are the fallbacks to the old state file names listed below. The ModemManager-compatible D-Bus
+interface (`org.freedesktop.ModemManager1`) is unchanged.
+
+Renamed:
+
+| Old | New |
+|---|---|
+| `/usr/lib/oriole/modem/` | `/usr/lib/oriole-modem/` |
+| `/usr/lib/oriole/modem/root` (private Android root) | `/usr/lib/oriole-modem/android` |
+| `/usr/lib/oriole/modem/props.vorgabe` (private) | `/usr/lib/oriole-modem/props.default` |
+| `modem-umgebung` (`kopieren`, `vorbereiten`, `start`, `innen`, `cdt`) | `modem-env` (`copy`, `prepare`, `start`, `inside`, `cdt`); environment variable `MIT` -> `ALONGSIDE` |
+| `gespraech.py` (`dienst`, `probe hoerer\|lautsprecher`), `oriole-gespraech.service` | `call_audio.py` (`service`, `probe earpiece\|speaker`), `oriole-call-audio.service` |
+| `oriole-ohr`, `oriole-ohr.service` (user service) | `oriole-ear`, `oriole-ear.service` |
+| `org.oriole.Gespraech.conf` | `org.oriole.Call.conf` |
+| D-Bus `org.oriole.Gespraech` (`/org/oriole/Gespraech`) | `org.oriole.Call` (`/org/oriole/Call`) |
+| methods `Lautsprecher`, `Stumm`, `Stand`, `Ausgang` | `Speaker`, `Mute`, `State`, `Output` |
+| signals `Ausgang`, `Geaendert` (args `gespraech`, `lautsprecher`, `stumm`), `Lautstaerke`, `KlingelnStumm` | `Output`, `Changed` (args `call`, `speaker`, `mute`), `Volume`, `RingingSilenced` |
+| D-Bus `org.oriole.Headset`: methods `Ton`, `Lautstaerke`, `Stand`; signals `Verbunden`, `TonWeg`, `TonGewuenscht`, `Lautstaerke`; error `KeinTon`; object `/org/oriole/Headset/Profil` | methods `Audio`, `Volume`, `State`; signals `Connected`, `AudioLost`, `AudioRequested`, `Volume`; error `NoAudio`; object `/org/oriole/Headset/Profile` |
+| routes `hoerer`, `lautsprecher` | `earpiece`, `speaker` |
+| `sit.py frage ...` with `funk`, `funkstand`, `sprache`, `daten`, `daten-erlauben`, `sms-senden`, `netzarten`, `verbinden`, `trennen`, `roh`; `sit.py sms-liste` | `sit.py ask ...` with `radio`, `radio-state`, `voice`, `data`, `data-allow`, `sms-send`, `network-modes`, `connect`, `disconnect`, `raw`; `sit.py sms-list` |
+| `cpctl.py stand`, `cpctl.py aus` | `cpctl.py state`, `cpctl.py off` |
+| `esim.py abholen`; `ESIM_SCHREIBEN=ja`, `ESIM_KENNUNGEN=zeigen`, `ESIM_SPUR` | `esim.py fetch`; `ESIM_WRITE=yes`, `ESIM_IDS=show`, `ESIM_TRACE` |
+| `oriole-modem` environment: `MODEM_KANAL`, `MODEM_STAND`, `MODEM_MERKER`, `MODEM_SIMMERKER`, `MODEM_TESTBUS`, `MODEM_SPUR` | `MODEM_CHANNEL`, `MODEM_STATE`, `MODEM_SERVICE_FILE`, `MODEM_SIM_FILE`, `MODEM_TEST_BUS`, `MODEM_TRACE` (`MODEM_AT`, `MODEM_OEM`, `MODEM_DISPLAY`, `MODEM_SMS`, `MODEM_XML`, `MODEM_APPS` unchanged) |
+| nft table `inet modem_schutz` | `inet modem_guard` (an old table of that name stays loaded until the next boot and keeps dropping) |
+| `/run/oriole-gespraech/vorher.json` (mixer state before the call) | `/run/oriole-call-audio/before.json` |
+| PulseAudio sink `alsa_output.platform-sound-aoc.lautsprecher` (renamed in oriole-audio) | `alsa_output.platform-sound-aoc.speaker` (no reference remains here) |
+| `tools/modem/umgebung-bauen.sh`, `bau.sh`, `paket-toybox.txt`, `export-modem.sh` | `tools/build-env.sh`, `tools/build-libprop.sh`, `tools/toybox-applets.txt`, `tools/assemble-android-root.sh` |
+
+State files (user data) renamed; the new name is read first, the old one only if it is the only one that exists, the new name is
+the only one written, and the old files are never moved or removed:
+
+| Old | New | Old keys read as aliases |
+|---|---|---|
+| `/var/lib/modem/dienst.json` | `/var/lib/modem/service.json` | `an` -> `enabled`, `arten` -> `modes` (`apn`, `ims` unchanged) |
+| `/var/lib/modem/sms/archiv/` | `/var/lib/modem/sms/archive/` | - (old archive is read by nobody; its 30 day expiry still applies) |
+| `/var/lib/modem/vorlage/` (templates of the partitions) | `/var/lib/modem/template/` | image by image: `template/` first, then `vorlage/` (read only) |
+| `/var/lib/oriole-gespraech/stufen.json` | `/var/lib/oriole-call-audio/levels.json` | `hoerer` -> `earpiece`, `lautsprecher` -> `speaker` |
+| `/run/oriole-modem/sim.json` (recreated at every modem start) | same name | key `netz` -> `network` |
+
+Messages that scripts might parse changed with the translation (for example `Modem ist da` -> `Modem is up`, `verbunden:` ->
+`connected:`, `Ton an` -> `Audio on`); the Bluetooth service name of the hands-free profile is now `Phone`.
+
+Tests (`make check`) were ported from the main project; the headset tests were adapted to the current `voice_tuning` interface of
+`oriole-audio`, and the modem test supplements the interface XML of older ModemManager versions.

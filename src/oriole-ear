@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""oriole-ear: screen off while the phone is at the ear during a call (Plasma Mobile; Phosh can do that itself).
+
+Flow like Android (Telecom ProximitySensorManager, DisplayPowerController): The proximity sensor runs only during a call over
+the earpiece, not with speakerphone or over Bluetooth. Near = screen off, far = on again. Switching to the speaker turns it on
+immediately, after hanging up only when the phone is away from the ear.
+
+Calls are reported by oriole-call-audio, proximity by oriole-sensors (net.hadess.SensorProxy, debounced like Android).
+"""
+import os
+import signal
+import socket
+import struct
+
+from gi.repository import Gio, GLib, GLibUnix
+
+CALL, CALL_PATH = "org.oriole.Call", "/org/oriole/Call"
+SENSOR, SENSOR_PATH = "net.hadess.SensorProxy", "/net/hadess/SensorProxy"
+ON, OFF = 0, 3              # org_kde_kwin_dpms.mode
+LINGER = 15                 # s: stay awake this long after hanging up and wait for "far"
+
+
+def log(*t):
+    print(*t, flush=True)
+
+
+class Screen:
+    """org_kde_kwin_dpms over a small Wayland connection of its own; open only during a call"""
+
+    def __init__(self):
+        p = os.environ.get("WAYLAND_DISPLAY", "wayland-0")
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+        self.s.settimeout(3)
+        self.rest, self.globals, self.state, self.pending = b"", [], {}, None
+        try:
+            self.s.connect(os.path.join(os.environ["XDG_RUNTIME_DIR"], p))
+            self.request(1, 1, struct.pack("<I", 2))                        # wl_display.get_registry
+            self.sync(3)
+            manager = next((g for g in self.globals if g[1] == "org_kde_kwin_dpms_manager"), None)
+            if not manager:
+                raise OSError("KWin does not offer org_kde_kwin_dpms")
+            self.bind(manager, 4)
+            n = 5
+            for g in [g for g in self.globals if g[1] == "wl_output"]:
+                self.bind(g, n)
+                self.request(4, 0, struct.pack("<II", n + 1, n))            # org_kde_kwin_dpms_manager.get
+                self.state[n + 1] = None
+                n += 2
+            self.sync(n)
+        except BaseException:
+            self.s.close()
+            raise
+
+    def request(self, obj, number, data=b""):
+        self.s.sendall(struct.pack("<II", obj, (8 + len(data)) << 16 | number) + data)
+
+    def bind(self, g, new):
+        t = g[1].encode() + b"\0"
+        self.request(2, 0, struct.pack("<II", g[0], len(t)) + t.ljust((len(t) + 3) // 4 * 4, b"\0") + struct.pack("<II", 1, new))
+
+    def sync(self, number):
+        self.pending = number
+        self.request(1, 0, struct.pack("<I", number))                       # wl_display.sync
+        while self.pending:
+            self.read()
+
+    def read(self):
+        d = self.s.recv(65536)
+        if not d:
+            raise OSError("KWin closed the connection")
+        self.rest += d
+        while len(self.rest) >= 8:
+            obj, header = struct.unpack_from("<II", self.rest)
+            if len(self.rest) < header >> 16:
+                break
+            a, self.rest = self.rest[8:header >> 16], self.rest[header >> 16:]
+            number = header & 0xffff
+            if obj == 1 and number == 0:
+                raise OSError("Wayland error: " + a[12:].rstrip(b"\0").decode(errors="replace"))
+            if obj == 2 and number == 0:
+                n = struct.unpack_from("<I", a, 4)[0]
+                self.globals.append((struct.unpack_from("<I", a)[0], a[8:8 + n - 1].decode()))
+            elif obj in self.state:
+                if number == 1:
+                    self.state[obj] = struct.unpack("<I", a)[0]
+            elif obj == self.pending:                                       # wl_callback.done
+                self.pending = None
+
+    def set_mode(self, mode):
+        for o in self.state:
+            self.request(o, 0, struct.pack("<I", mode))
+            self.state[o] = mode
+
+    def close(self):
+        self.s.close()
+
+
+class Ear:
+    def __init__(self, system, screen=Screen):
+        self.v, self.make_screen = system, screen
+        self.screen = self.source = self.timer = self.lock = None
+        self.earpiece = self.near = self.dark = self.sensor = self.bluetooth = False
+        # dark: we switched it off. If someone switches it on again with the power key, it stays that way.
+        system.signal_subscribe(CALL, CALL, "Output", CALL_PATH, None, 0, lambda c, s, p, i, n, a: self.output(*a.unpack()))
+        system.signal_subscribe(CALL, CALL, "Changed", CALL_PATH, None, 0, lambda c, s, p, i, n, a: self.call_changed(*a.unpack()))
+        system.signal_subscribe(SENSOR, "org.freedesktop.DBus.Properties", "PropertiesChanged", SENSOR_PATH, None, 0,
+                                lambda c, s, p, i, n, a: self.proximity(a.unpack()[1].get("ProximityNear")))
+        Gio.bus_watch_name_on_connection(system, CALL, 0, lambda *_: self.query(), lambda *_: self.call_changed(False, False, False))
+        Gio.bus_watch_name_on_connection(system, SENSOR, 0, lambda *_: self.claim(), lambda *_: self.sensor_gone())
+
+    def call(self, target, path, iface, method, args=None, done=None):
+        def finished(q, res):
+            try:
+                w = q.call_finish(res).unpack()
+            except GLib.Error as e:
+                return log(method, e.message)
+            return done and done(*w)
+        self.v.call(target, path, iface, method, args, None, 0, 5000, None, finished)
+
+    def query(self):
+        self.call(CALL, CALL_PATH, CALL, "Output", None, self.output)
+        self.call(CALL, CALL_PATH, CALL, "State", None, self.call_changed)
+
+    # --- Sensor
+    def claim(self):
+        if self.earpiece:
+            self.sensor = True
+            self.call(SENSOR, SENSOR_PATH, SENSOR, "ClaimProximity", None, lambda *_: self.call(
+                SENSOR, SENSOR_PATH, "org.freedesktop.DBus.Properties", "Get", GLib.Variant("(ss)", (SENSOR, "ProximityNear")), self.proximity))
+
+    def release(self):
+        if self.sensor:
+            self.sensor = False
+            self.call(SENSOR, SENSOR_PATH, SENSOR, "ReleaseProximity")
+
+    def sensor_gone(self):
+        self.proximity(False)
+
+    def proximity(self, near):
+        if near is None or not self.sensor or near == self.near:
+            return
+        self.near = near
+        if near and self.earpiece:
+            self.switch(False)
+        elif not near:
+            self.switch(True)
+            if not self.earpiece:
+                self.finish()
+
+    # --- Call
+    def output(self, route):
+        self.bluetooth = route == "bluetooth"      # always comes before "Changed"
+
+    def call_changed(self, audio, speaker, _mute):
+        earpiece = audio and not speaker and not self.bluetooth
+        if earpiece == self.earpiece and (earpiece or not audio):
+            return
+        self.earpiece = earpiece
+        if earpiece:
+            self.wait_for_far(False)
+            if not self.sensor:
+                self.claim()
+            elif self.near:
+                self.switch(False)
+        elif audio or not self.near or not self.dark:
+            self.switch(True)         # speakerphone: bright at once; hung up and not at the ear: it is already
+            self.finish()
+        else:
+            self.wait_for_far(True)           # hung up, still at the ear: dark until "far"
+
+    def wait_for_far(self, on):
+        """The phone must not fall asleep in this time: The sensor does not wake it, the screen would stay off."""
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = None
+        if self.lock is not None:
+            os.close(self.lock)
+            self.lock = None
+        if on:
+            self.timer = GLib.timeout_add_seconds(LINGER, self.expired)
+            try:
+                _, fds = self.v.call_with_unix_fd_list_sync(
+                    "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "Inhibit",
+                    GLib.Variant("(ssss)", ("sleep", "Phone", "Waiting until the phone is away from the ear", "block")), None, 0, 2000, None, None)
+                self.lock = fds.get(0)
+            except GLib.Error as e:
+                log("Sleep lock:", e.message)
+
+    def expired(self):
+        self.timer = None
+        self.finish()                     # stays dark as after the power key
+        return GLib.SOURCE_REMOVE
+
+    def finish(self):
+        self.wait_for_far(False)
+        self.release()
+        self.near = self.dark = False
+        if self.screen:
+            GLib.source_remove(self.source)
+            self.screen.close()
+            self.screen = self.source = None
+
+    # --- Screen
+    def switch(self, on):
+        if on and not self.dark:
+            return
+        try:
+            if not self.screen:
+                self.screen = self.make_screen()
+                self.source = GLibUnix.fd_add_full(0, self.screen.s.fileno(), GLib.IOCondition.IN | GLib.IOCondition.HUP, self.wayland)
+            if not on and ON not in self.screen.state.values():
+                return                  # was already off
+            self.screen.set_mode(ON if on else OFF)
+            self.dark = not on
+            log("Screen", "on" if on else "off")
+        except OSError as e:
+            log("Screen:", e)
+            self.lost()
+
+    def wayland(self, *_):
+        try:
+            self.screen.read()
+        except OSError as e:
+            log("Screen:", e)
+            self.source = None
+            self.lost()
+            return GLib.SOURCE_REMOVE
+        if self.dark and ON in self.screen.state.values():
+            self.dark = False         # power key: holds until the phone has been away from the ear once
+        return GLib.SOURCE_CONTINUE
+
+    def lost(self):
+        if self.screen:
+            if self.source:
+                GLib.source_remove(self.source)
+            self.screen.close()
+        self.screen = self.source = None
+        self.dark = False
+
+
+if __name__ == "__main__":
+    loop = GLib.MainLoop()
+    ear = Ear(Gio.bus_get_sync(Gio.BusType.SYSTEM))
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        GLibUnix.signal_add(GLib.PRIORITY_HIGH, sig, loop.quit)
+    loop.run()
+    ear.switch(True)
+    ear.finish()

@@ -1,0 +1,24 @@
+[Unit]
+Description=Pixel 6: call audio
+After=multi-user.target dbus.socket oriole-audio.service
+
+[Service]
+Type=dbus
+BusName=org.oriole.Call
+ExecStart=/usr/bin/python3 /usr/lib/oriole-modem/call_audio.py service
+Restart=on-failure
+RestartSec=5
+RuntimeDirectory=oriole-call-audio
+RuntimeDirectoryPreserve=restart
+# remembered volume steps
+StateDirectory=oriole-call-audio
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateNetwork=true
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
