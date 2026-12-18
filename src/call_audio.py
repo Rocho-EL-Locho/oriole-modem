@@ -538,7 +538,7 @@ class Service:
 
 
 def service():
-    global Gio, GLib
+    global Gio, GLib, GLibUnix
     from gi.repository import Gio, GLib, GLibUnix
     v = Gio.bus_get_sync(Gio.BusType.SYSTEM)
     loop = GLib.MainLoop()

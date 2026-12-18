@@ -48,3 +48,9 @@ Messages that scripts might parse changed with the translation (for example `Mod
 
 Tests (`make check`) were ported from the main project; the headset tests were adapted to the current `voice_tuning` interface of
 `oriole-audio`, and the modem test supplements the interface XML of older ModemManager versions.
+
+Fixed:
+
+- `call_audio.py`: the volume keys during a call failed with a `NameError` (`GLibUnix` was only imported
+  locally in `service()`), so the key handler never started. Found while translating; the keys were not tested in a
+  real call before.
