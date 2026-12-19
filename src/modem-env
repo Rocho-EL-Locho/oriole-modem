@@ -89,6 +89,10 @@ prepare() {
 		chmod 400 $T/$p.new; sync; mv $T/$p.new $T/$p.img
 	done
 	for p in efs efs_backup modem_userdata persist; do cat "$(tpl $p)" > $D/$p.img; done
+	# persist is mounted read only. If the real partition was not unmounted cleanly when the template was taken, its
+	# journal still needs replaying ("needs_recovery") and a read-only mount fails. Replay it in the working copy only,
+	# which gives the state Android sees after mounting persist; the real partition is never touched.
+	e2fsck -E journal_only -y $D/persist.img >/dev/null 2>&1 || true
 	cmp -s "$(tpl modem_a)" $D/modem_a.img || cat "$(tpl modem_a)" > $D/modem_a.img
 	rm -f /run/oriole-modem/sim.json
 }

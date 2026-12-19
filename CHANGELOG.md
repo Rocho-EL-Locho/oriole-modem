@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.1 (2026-12-19)
+
+- `modem-env prepare` replays the ext4 journal of the `persist` working copy (`e2fsck -E journal_only`) before it is
+  mounted read only. If the template was taken while the real `persist` partition had not been unmounted cleanly, the
+  copy carried `needs_recovery`, the read-only mount failed ("cannot mount /dev/loopN read-only") and the modem never
+  started. Only the working copy is changed; the real partition stays untouched.
+
 ## 1.0.0 (2026-12-18)
 
 First release as a separate repository. The telephony services moved out of the package `modem-google-oriole` (package release r12)
