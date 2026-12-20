@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0 (2026-12-20)
+
+- After every data call the service sets the fast dormancy timers (SIT 0x0605), like Android's RIL does at the end of
+  each data call setup (`PsSetupDataCallHandler::DoSetFastDormancy`). The four values depend on the carrier as in
+  Android's table (Telekom 0, 6, 10, 6; every network without its own entry 10, 10, 10, 10); the carrier is
+  recognised by MCC/MNC and, where Android needs more, by the SPN.
+
 ## 1.0.1 (2026-12-19)
 
 - `modem-env prepare` replays the ext4 journal of the `persist` working copy (`e2fsck -E journal_only`) before it is

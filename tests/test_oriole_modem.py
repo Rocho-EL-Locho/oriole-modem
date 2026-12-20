@@ -129,6 +129,8 @@ def modem():
         elif mid == 0xD03:
             answers["hung_up"] = bytes(d[:3])
             after = lambda: ind(0xD04, call(d[0], 6, ""))  # noqa: E731
+        elif mid == 0x605:
+            answers["fast_dormancy"] = bytes(d)
         elif mid == 0x601:
             answers["torn_down"] = answers.get("torn_down", b"") + d[:1]
             after = lambda: ind(0x604, b"\0")  # noqa: E731
@@ -213,6 +215,7 @@ def check():
         o = mmcli("-m", "0", "--simple-connect=apn=internet.telekom,ip-type=ipv4v6")
         assert "successfully connected" in o, o
         assert answers["apn"] == b"internet.telekom"
+        assert answers["fast_dormancy"] == bytes([0, 6, 10, 6]), answers    # Telekom, like Android's RIL
         t = mmcli("-b", "0")
         for w in ("rmnet0", "192.0.2.10", "10.74.210.210", "2a01:598:1234:5678::1", "connected: yes", "1500"):
             assert w in t, (w, t)

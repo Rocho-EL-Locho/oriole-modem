@@ -64,6 +64,36 @@ TECHNOLOGY = {1: 1 << 3, 2: 1 << 4, 3: 1 << 5, 9: 1 << 6, 10: 1 << 7, 11: 1 << 8
               19: 1 << 14, 20: 1 << 15}
 # 0x0928, bits like Android's IndicationFilter: signal strength, network state, link dormancy, throughput, channel ...
 FILTER_AWAKE, FILTER_SLEEP = 0x7F, 0
+# 0x0605 after every data call, like Android's RIL (PsSetupDataCallHandler::DoSetFastDormancy at the end of
+# OnSetupDataCallDone): four fast dormancy timers ("5 ms *"), chosen by Android's carrier id. The carriers with their own
+# values are recognized like in Android's carrier_list by MCC/MNC and, where Android needs more, by the SPN (GID1, IMSI
+# prefixes and the APN are not looked at here); every other network gets 10, 10, 10, 10 like on Android.
+FAST_DORMANCY = [  # (MCC/MNC, SPNs or None, timers); Android carrier id in the comment
+    (("26201", "26206"), ("Telekom.de", "T-Campus", "T-Mobile D", "Business", "Privat"), (0, 6, 10, 6)),   # 3 Telekom
+    (("26202",), ("", "Vodafone", "Vodafone.de", "vodafone.de"), (0, 6, 0, 6)),                               # 25 Vodafone
+    (("26207", "26211"), None, (0, 0, 6, 6)),                                                                 # 1454 O2
+    (("26209",), None, (0, 6, 0, 6)),                                                                         # 2147 Vodafone Lab
+    (("20809", "20810", "20811", "20813"), None, (0, 10, 0, 10)),                                             # 27 SFR
+    (("20800", "20801", "20802"), ("Orange F",), (0, 6, 10, 6)),                                              # 32 Orange
+    (("20820", "20821", "20888"), None, (6, 4, 6, 4)),                                                        # 1487 Bouygues
+    (("23415", "23491"), ("", "Vodafone", "vodafone UK"), (0, 10, 0, 10)),                                   # 28 Vodafone UK
+    (("23410",), None, (0, 0, 6, 6)),                                                                         # 1492 O2 UK
+    (("23420", "23494", "23594"), None, (0, 0, 0, 10)),                                                       # 1505 Three, 2425 iD
+    (("23430", "23431", "23432", "23433", "23486"), None, (0, 6, 10, 6)),                                     # 718 EE
+    (("44020",), None, (0, 14, 0, 14)),                                                                       # 1894 SoftBank
+    (("310026", "310160", "310200", "310210", "310220", "310230", "310240", "310250", "31026", "310260", "310270",
+      "310300", "310310", "310490", "310530", "310640", "310660", "310800", "311490", "311882", "312250"),
+     None, (0, 34, 0, 5)),                                                                                    # 1 T-Mobile US
+]
+
+
+def fast_dormancy(network, spn):
+    for nets, spns, timers in FAST_DORMANCY:
+        if network in nets and (spns is None or spn in spns):
+            return timers
+    return (10, 10, 10, 10)
+
+
 BUILD = "CP3A.261005.002.A1"     # build of the stock firmware, part of the device identification towards IMS
 PERMISSIONS = {  # method -> polkit action; everything else is allowed for whoever the D-Bus rule lets through
     "Messaging": ("List", "Create", "Delete", "SetDefaultStorage"), "Sms": ("Send", "Store"),
@@ -536,6 +566,13 @@ class Service:
                         GLib.timeout_add(1000, self.display_on)
         run_flow(run())
 
+    def set_fast_dormancy(self, k):
+        """after every data call, like Android (also when it failed)"""
+        timers = fast_dormancy(self.sim.get("network", ""), self.sim.get("name", ""))
+        e, _ = yield k.ask(0x605, bytes(timers), 10)
+        if e:
+            log("Fast dormancy %s: error %s" % (timers, e))
+
     def filter_indications(self, mask):
         if self.channel and self.sim:
             yield self.channel.ask(0x928, struct.pack("<I", mask), 2)
@@ -858,6 +895,7 @@ class Service:
         e = ims.entry((yield from ask("List", ims.LIST)), ims.CID)
         if not e:
             r = yield from ask("IMS connection", ims.SETUP, ims.data_call(ims.CID, "ims", 3, 1, 3), 60)
+            yield from self.set_fast_dormancy(k)
             if len(r) >= 2 and struct.unpack_from("<H", r)[0]:
                 raise ModemError("Core.Failed", "IMS connection rejected, reason %d" % struct.unpack_from("<H", r)[0])
             e = ims.entry((yield from ask("List", ims.LIST)), ims.CID)
@@ -957,6 +995,7 @@ class Service:
             e, r = yield self.channel.ask(0x600, ims.data_call(
                 b["cid"], b["apn"], {"IP": 1, "IPV6": 2, "IPV4V6": 3}[b["ip_type"]], user=b["user"], password=b["password"],
                 auth=3 if b["user"] else 0), 60)
+            yield from self.set_fast_dormancy(self.channel)
             if e != 0 or len(r) < 0x84:
                 raise ModemError("MobileEquipment.Unknown", "Connection rejected (error %s)" % e)
             v = parse_data_call(r)
