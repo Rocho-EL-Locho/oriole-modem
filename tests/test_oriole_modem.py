@@ -27,7 +27,8 @@ def xml_copy():
     os.makedirs(T + "/xml")
     for f in glob.glob(src + "/org.freedesktop.ModemManager1*.xml"):
         shutil.copy(f, T + "/xml")
-    for kind, name, typ in (("Modem", "IgnoredPorts", "as"), ("Bearer", "DisconnectRequest", "b"), ("Call", "DtmfToneDuration", "u")):
+    for kind, name, typ in (("Modem", "IgnoredPorts", "as"), ("Bearer", "DisconnectRequest", "b"), ("Call", "DtmfToneDuration", "u"),
+                            ("Cbm", "Language", "s")):
         f = "%s/xml/org.freedesktop.ModemManager1.%s.xml" % (T, kind)
         s = open(f).read()
         if 'name="%s"' % name not in s:
@@ -40,7 +41,7 @@ oem, oem_service = os.openpty()      # side channel (/dev/oem_ipc1)
 tty.setraw(oem_service)
 os.environ["MODEM_OEM"] = os.ttyname(oem_service)
 os.environ.update(MODEM_TEST_BUS="1", MODEM_SMS=T + "/sms", MODEM_SERVICE_FILE=T + "/service.json", MODEM_STATE=T + "/state",
-                  MODEM_SIM_FILE=T + "/sim", MODEM_APPS="mmcli", MODEM_XML=xml_copy(),
+                  MODEM_SIM_FILE=T + "/sim", MODEM_CBM_FILE=T + "/cbm.json", MODEM_APPS="mmcli", MODEM_XML=xml_copy(),
                   DBUS_SYSTEM_BUS_ADDRESS=os.environ["DBUS_SESSION_BUS_ADDRESS"])
 sys.dont_write_bytecode = True
 sys.path.insert(0, H)

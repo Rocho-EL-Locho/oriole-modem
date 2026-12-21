@@ -11,6 +11,9 @@ SMS stay in /var/lib/modem/sms until an app deletes them; they are acknowledged 
 to /var/lib/modem/sms/archive for 30 days (older installations used sms/archiv, which is still pruned but never written).
 Numbers, contents, IMEI, ICCID and IMSI never appear in the log.
 
+Warning messages (cell broadcast, cbm.py): the service sets the channels like Android, puts pages together, drops repetitions and
+offers the messages for 24 hours. oriole-cell-alert shows them in the session of the user. Their text never appears in the log.
+
 Calls run over IMS (ims.py), the audio over oriole-call-audio. Emergency calls are untested.
 
 Not included: calls without IMS (2G), PIN entry, manual network selection, 5G.
@@ -29,6 +32,7 @@ import time
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import cbm  # noqa: E402
 import ims  # noqa: E402
 import sit  # noqa: E402
 import sms  # noqa: E402
@@ -44,6 +48,8 @@ SERVICE_FILE = os.environ.get("MODEM_SERVICE_FILE", "/var/lib/modem/service.json
 # Name used up to the move to the separate repository (modem-google-oriole r12): read if it is the only one, never written
 # and never removed. Its keys "an" and "arten" are accepted as aliases for "enabled" and "modes".
 LEGACY_SERVICE_FILE = os.path.join(os.path.dirname(SERVICE_FILE), "dienst.json")
+# Warning messages of the last 24 hours: to recognize repetitions, and for the session if it starts later
+CBM_FILE = os.environ.get("MODEM_CBM_FILE", "/var/lib/modem/cbm.json")
 # SIM data of this modem start: the modem reports them only once; this way the service survives a restart of its own.
 # oriole-modem-firmware deletes the file at every modem start.
 SIM_FILE = os.environ.get("MODEM_SIM_FILE", "/run/oriole-modem/sim.json")
@@ -52,6 +58,7 @@ PROVIDERS = "/usr/share/mobile-broadband-provider-info/serviceproviders.xml"
 TEST_BUS = os.environ.get("MODEM_TEST_BUS")      # session bus instead of system bus, no polkit, no network commands
 
 MM = "org.freedesktop.ModemManager1"
+VERSION = "1.25.95"       # whose interface this is (cellbroadcastd calls 1.24 unsupported, as that cannot set channels)
 ROOT = "/org/freedesktop/ModemManager1"
 MODEM, SIM = ROOT + "/Modem/0", ROOT + "/SIM/0"
 ERRORS = MM + ".Error."
@@ -100,9 +107,10 @@ PERMISSIONS = {  # method -> polkit action; everything else is allowed for whoev
     "Modem": ("Enable", "CreateBearer", "DeleteBearer", "SetPowerState", "SetCurrentModes", "SetPrimarySimSlot"),
     "Voice": ("CreateCall", "DeleteCall", "HoldAndAccept", "HangupAndAccept", "HangupAll", "Transfer"),
     "Call": ("Start", "Accept", "Deflect", "JoinMultiparty", "LeaveMultiparty", "Hangup", "SendDtmf"),
-    "Simple": ("Connect", "Disconnect"), "Bearer": ("Connect", "Disconnect")}
+    "Simple": ("Connect", "Disconnect"), "Bearer": ("Connect", "Disconnect"), "CellBroadcast": ("Delete", "SetChannels")}
 ACTION = {"Voice": "Voice", "Call": "Voice", "Messaging": "Messaging", "Sms": "Messaging", "Modem": "Device.Control",
-          "Simple": "Device.Control", "Bearer": "Device.Control"}
+          "Simple": "Device.Control", "Bearer": "Device.Control", "CellBroadcast": "CellBroadcast",
+          "CellBroadcast.SetChannels": "Device.Control"}      # single methods that ModemManager protects differently
 
 
 def log(*a):
@@ -308,6 +316,11 @@ def at(command, seconds=8):
 
 # ---- D-Bus ----
 
+def full_name(short):
+    """interface: "Modem" -> ModemManager's name; names of our own are given in full"""
+    return short if short.startswith("org.") else MM + ("." + short if short else "")
+
+
 class Bus:
     """Objects with the interfaces from ModemManager's XML, including the ObjectManager"""
 
@@ -317,6 +330,7 @@ class Bus:
         for f in glob.glob(XML + "/" + MM + "*.xml"):
             for i in Gio.DBusNodeInfo.new_for_xml(open(f).read()).interfaces:
                 self.info[i.name] = i
+        self.info[cbm.INTERFACE] = Gio.DBusNodeInfo.new_for_xml(cbm.INTERFACE_XML).interfaces[0]
         om = Gio.DBusNodeInfo.new_for_xml("""<node><interface name="org.freedesktop.DBus.ObjectManager">
           <method name="GetManagedObjects"><arg type="a{oa{sa{sv}}}" direction="out"/></method>
           <signal name="InterfacesAdded"><arg type="o"/><arg type="a{sa{sv}}"/></signal>
@@ -325,6 +339,10 @@ class Bus:
 
     def type_of(self, iface, name):
         return next(p.signature for p in self.info[iface].properties if p.name == name)
+
+    def knows(self, short, name):
+        """does the installed version of ModemManager's interface have this property?"""
+        return any(p.name == name for p in self.info[full_name(short)].properties)
 
     def _all(self, path):
         return {i: {n: GLib.Variant(self.type_of(i, n), w) for n, w in e.items()} for i, e in self.objects[path][0].items()}
@@ -336,7 +354,7 @@ class Bus:
         """interfaces: short name -> properties; missing properties are a programming error"""
         e, ids = {}, []
         for short, values in interfaces.items():
-            name = MM + ("." + short if short else "")
+            name = full_name(short)
             expected = {p.name for p in self.info[name].properties}
             if expected != set(values):
                 raise ValueError("%s: %s" % (name, expected ^ set(values)))
@@ -423,7 +441,7 @@ class Bus:
         self.v.call("org.freedesktop.PolicyKit1", "/org/freedesktop/PolicyKit1/Authority",
                     "org.freedesktop.PolicyKit1.Authority", "CheckAuthorization",
                     GLib.Variant("((sa{sv})sa{ss}us)", (("system-bus-name", {"name": GLib.Variant("s", sender)}),
-                                                       MM + "." + ACTION[short], {}, 0, "")),
+                                                       MM + "." + ACTION.get(short + "." + method, ACTION[short]), {}, 0, "")),
                     GLib.VariantType("((bba{ss}))"), Gio.DBusCallFlags.NONE, -1, None, asked)
 
 
@@ -457,6 +475,16 @@ def quality(rsrp=None, rssi=None):
     """Reception in percent; for LTE such that Android's bar limits (-128, -118, -108, -98 dBm) lie at 20, 40, 60, 80 %"""
     q = (rsrp + 138) * 2 if rsrp is not None else rssi * 100 // 31
     return max(0, min(100, q))
+
+
+def cell(d, rat):
+    """answer to 0x0701 -> (area, cell), -1 = unknown. LTE: TAC and ECI, otherwise LAC and CID (offsets: libsitril,
+    ProtocolNetDataRegStateAdapter). This is where the phone is: never log it"""
+    if len(d) < 0x19:
+        return -1, -1
+    lte = rat == 14
+    area, number = struct.unpack_from("<I" if lte else "<H", d, 0xD if lte else 4)[0], struct.unpack_from("<I", d, 0x15 if lte else 8)[0]
+    return -1 if area in (0, 0xFFFF, 0xFFFFFFFF) else area, -1 if number in (0, 0xFFFFFFFF) else number
 
 
 def parse_data_call(r):
@@ -514,16 +542,23 @@ class Service:
         self.parts = {}         # (sender, number, count) -> {part: (file, content)}
         self.calls = {}         # path -> dict(nr = number at the modem or None)
         self.audio_on = False
-        self.counter = {"Bearer": 0, "SMS": 0, "Call": 0}
+        self.counter = {"Bearer": 0, "SMS": 0, "Call": 0, "CBM": 0}
         self.net_scheduled = self.busy = False
         self.tpid = []
         self.ims_state, self.ims_run, self.ims_pause = "off", 0, 0
+        self.location = ("", -1, -1)    # network, area (LAC, TAC), cell: only for the repetitions of warning messages
+        self.cbms = {}                  # path -> entry of self.warnings
+        self.warnings = self.load_warnings()
+        self.cb_pages, self.cb_unreadable = cbm.Pages(), set()
+        self.cb_channels = None         # ranges the modem has taken
+        self.cb_extra = []              # ranges a program asked for with SetChannels
+        self.cb_busy, self.cb_pause = False, 0      # setting in progress; not again before this time (monotonic)
         self.prefs = load_service_state()
         self.prefs.setdefault("enabled", True)
         self.prefs.setdefault("modes", 10)
         os.makedirs(SMS_DIR + "/archive", 0o700, exist_ok=True)
         self.bus = Bus(v, self)
-        self.bus.add(ROOT, {"": {"Version": "1.24.0"}})
+        self.bus.add(ROOT, {"": {"Version": VERSION}})
         self.imei = ""
         GLib.timeout_add_seconds(2, self.look_for_modem)
         GLib.timeout_add_seconds(30, self.tick)
@@ -638,6 +673,10 @@ class Service:
             self.bus.remove(p)
         self.calls.clear()
         self.sim, self.package_set, self.eps, self.reg = {}, False, None, (0, 0)
+        for p in self.cbms:
+            self.bus.remove(p)
+        self.cbms.clear()               # they stay in self.warnings, publish() offers them again
+        self.location, self.cb_channels, self.cb_pages, self.cb_pause = ("", -1, -1), None, cbm.Pages(), 0
         self.ims_state = "off"
         self.ims_run += 1
 
@@ -717,6 +756,8 @@ class Service:
                 "Gid2": b"", "SimType": 0, "EsimStatus": 0, "Removability": 0}})
         sim = SIM if a else "/"
         self.state = DISABLED if a else -1
+        for w in self.warnings:
+            self.publish_warning(w)
         self.bus.add(MODEM, {
             "Modem": {
                 "Sim": sim, "SimSlots": [sim], "PrimarySimSlot": 1, "Bearers": [], "SupportedCapabilities": [12],
@@ -736,6 +777,7 @@ class Service:
                 "InitialEpsBearerSettings": empty, "PacketServiceState": 0, "Nr5gRegistrationSettings": empty},
             "Modem.Simple": {},
             "Modem.Messaging": {"Messages": [], "SupportedStorages": [2], "DefaultStorage": 2},
+            "Modem.CellBroadcast": {"CellBroadcasts": list(self.cbms), "Channels": []},
             "Modem.Voice": {"Calls": [], "EmergencyOnly": False},
             "Modem.Signal": {"Rate": 0, "RssiThreshold": 0, "ErrorRateThreshold": False, "Cdma": empty, "Evdo": empty,
                              "Gsm": empty, "Umts": empty, "Lte": empty, "Nr5g": empty}})
@@ -748,6 +790,8 @@ class Service:
             self.tpid.append((ims.SMS_OK if mid >> 8 == 0xD else 0x102, b[8]))
             run_flow(self.acknowledge())
             self.sms_file(path)
+        elif mid == cbm.INDICATION:
+            self.cell_broadcast(b)
         elif mid >> 8 == 1:
             sit.save("sms-%04x" % mid, b)
         elif mid == 0x4602 and len(b) >= 0xB6:
@@ -819,9 +863,160 @@ class Service:
         else:
             self.set_state(REGISTERED if self.reg[0] in (1, 5) else SEARCHING if self.reg[0] == 2 else ENABLED)
 
+    # ---- Warning messages (cell broadcast) ----
+    def load_warnings(self):
+        try:
+            with open(CBM_FILE) as f:
+                return [w for w in json.load(f) if abs(time.time() - w["time"]) < cbm.DAY and len(w["place"]) and
+                        {"id", "channel", "serial", "primary", "text", "language", "country", "level", "warning"} <= set(w)]
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError, TypeError, KeyError) as e:
+            log("Warning messages not readable: %r" % e)
+            return []
+
+    def save_warnings(self):
+        try:
+            with open(CBM_FILE + ".new", "w") as f:
+                json.dump(self.warnings, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.rename(CBM_FILE + ".new", CBM_FILE)
+        except OSError as e:
+            log("Warning messages not saved: %s" % e)
+
+    def publish_warning(self, w):
+        if w.get("deleted"):
+            return None
+        self.counter["CBM"] += 1
+        p = "%s/CBM/%d" % (ROOT, self.counter["CBM"] - 1)
+        values = {"State": 2, "Text": w["text"], "Channel": w["channel"], "MessageCode": w["serial"] >> 4 & 0x3FF,
+                  "Update": w["serial"] & 15}
+        if self.bus.knows("Cbm", "Language"):       # since ModemManager 1.26
+            values["Language"] = w["language"]
+        self.cbms[p] = w
+        self.bus.add(p, {
+            "Cbm": values,
+            cbm.INTERFACE: {"Id": w["id"], "Time": int(w["time"]), "Language": w["language"], "Country": w["country"],
+                            "Level": w["level"], "Warning": w["warning"]}})
+        return p
+
+    def cell_broadcast(self, b):
+        """0x0110. An error must not get out of here: the channel would no longer be read"""
+        try:
+            now = time.time()
+            m = self.cb_pages.add(cbm.unpack_indication(b), self.location, now)
+            if m:
+                self.new_warning(m, now)
+        except Exception as e:  # noqa: BLE001
+            kept = b[8:] not in self.cb_unreadable and len(self.cb_unreadable) < 20     # the network repeats it for hours
+            if kept:
+                self.cb_unreadable.add(b[8:])
+                log("Warning message not readable (%r), kept in %s" % (e, os.path.basename(sit.save("sms-0110", b))))
+
+    def new_warning(self, m, now):
+        what = "channel %d, serial number 0x%04x" % (m["channel"], m["serial"])
+        if cbm.duplicate(m, self.warnings, now):
+            return
+        tables = cbm.countries(self.location[0][:3], self.sim.get("network", "")[:3])
+        table, r = cbm.find(m["channel"], tables) or ("", None)
+        level = r.level if r and cbm.enabled(r.level, self.switches()) else ""
+        if not level and not any(first <= m["channel"] <= last for first, last in self.cb_extra):
+            log("Warning message of a channel that is off (%s)" % what)
+            return
+        text = m["text"]
+        if m["primary"]:
+            text = cbm.WARNINGS.get(m["warning"], cbm.WARNINGS[4])[0]      # it has none of its own
+        if not text.strip():
+            log("Warning message without a text (%s)" % what)
+            return
+        w = {"id": "%04x-%04x-%d" % (m["channel"], m["serial"], now * 1000), "time": now, "channel": m["channel"],
+             "serial": m["serial"], "primary": m["primary"], "place": list(m["place"]), "text": text,
+             "language": m["language"], "country": table, "level": level, "warning": m["warning"]}
+        self.warnings.append(w)
+        self.save_warnings()
+        log("WARNING MESSAGE, %s, level %s, language %s, %d characters%s" % (
+            what, level or "none (asked for by a program)", m["language"] or "unknown", len(text),
+            "; it names an area, which is not checked" if m["area"] else ""))
+        if MODEM in self.bus.objects:
+            p = self.publish_warning(w)
+            self.bus.set(MODEM, "Modem.CellBroadcast", CellBroadcasts=list(self.cbms))
+            self.bus.emit(MODEM, "Modem.CellBroadcast", "Added", "(o)", p)
+
+    def expire_warnings(self):
+        old = [w for w in self.warnings if abs(time.time() - w["time"]) >= cbm.DAY]
+        if old:
+            self.warnings = [w for w in self.warnings if w not in old]
+            self.save_warnings()
+            for p in [p for p, w in self.cbms.items() if w in old]:
+                self.remove_warning(p)
+
+    def remove_warning(self, p):
+        del self.cbms[p]
+        self.bus.remove(p)
+        self.bus.set(MODEM, "Modem.CellBroadcast", CellBroadcasts=list(self.cbms))
+        self.bus.emit(MODEM, "Modem.CellBroadcast", "Deleted", "(o)", p)
+
+    def switches(self):
+        s = self.prefs.get("cell_broadcast")
+        return s if isinstance(s, dict) else {}
+
+    def update_channels(self):
+        """The modem keeps no channels: set them when the radio was switched on, the country or the wishes changed. First the
+        list, then the activation, like Android's framework"""
+        tables = cbm.countries(self.location[0][:3], self.sim.get("network", "")[:3])
+        want = cbm.wanted(tables, self.switches(), self.cb_extra)
+        if want == self.cb_channels or self.cb_busy or time.monotonic() < self.cb_pause or \
+                self.bus.get(MODEM, "Modem", "PowerState") != 3:
+            return
+        k, self.cb_busy = self.channel, True
+        try:
+            for mid, data in ((cbm.CONFIG, cbm.config(want)), (cbm.ACTIVATION, cbm.activation(True))):
+                e, _ = yield k.ask(mid, data, 10)
+                if self.channel is not k:
+                    return
+                if e != 0:
+                    self.cb_pause = time.monotonic() + 300
+                    log("WARNING MESSAGES ARE NOT RECEIVED: 0x%04x error %s, again in 5 minutes" % (mid, e))
+                    return
+            self.cb_channels = want
+            self.bus.set(MODEM, "Modem.CellBroadcast", Channels=want)
+            e, d = yield k.ask(cbm.READ, b"", 10)
+            try:
+                there = cbm.merge(cbm.parse_config(d)) if e == 0 else "error %s" % e
+            except ValueError as f:
+                there = str(f)
+            log("Warning messages: channels %s%s" % (", ".join("%d-%d" % x if x[0] != x[1] else str(x[0]) for x in want),
+                                                     "" if there == want else "; THE MODEM SAYS %s" % there))
+        finally:
+            self.cb_busy = False
+
+    def m_CellBroadcast_List(self, path):
+        return list(self.cbms)
+
+    def m_CellBroadcast_Delete(self, path, p):
+        if p not in self.cbms:
+            raise ModemError("Core.NotFound", "unknown")
+        self.cbms[p]["deleted"] = True          # the entry stays for a day: the network goes on repeating the message
+        self.cbms[p]["text"] = ""
+        self.save_warnings()
+        self.remove_warning(p)
+
+    def m_CellBroadcast_SetChannels(self, path, channels):
+        """Adds to the channels of the service: a program must not switch warnings off by asking for its own list"""
+        if any(not 0 <= first <= last <= 0xFFFF for first, last in channels):
+            raise ModemError("Core.InvalidArgs", "Channel range")
+        extra = cbm.merge(channels)
+        if len(cbm.wanted(cbm.CHANNELS, dict.fromkeys(cbm.SWITCHES, True), extra)) > cbm.MAX_RANGES:
+            raise ModemError("Core.InvalidArgs", "too many channel ranges")
+        self.cb_extra, self.cb_pause = extra, 0
+        yield from self.update_channels()
+        self.schedule_net()         # if a change was just in progress
+
     def tick(self):
         if self.channel and MODEM in self.bus.objects and self.sim and self.state > DISABLED:
             self.schedule_net()
+        self.expire_warnings()
         now = time.time()
         for d in (SMS_DIR + "/archive", SMS_DIR + "/archiv"):
             for f in glob.glob(d + "/*"):
@@ -869,6 +1064,9 @@ class Service:
         self.bus.set(MODEM, "Modem", AccessTechnologies=self.reg[1])
         self.set_signal(q, lte, gsm)
         self.update_state()
+        if plmn:        # without registration the last one stays, otherwise the same warning would come once more
+            self.location = (plmn,) + cell(d, d[3])
+        yield from self.update_channels()
         if self.ims_state == "off" and best in (1, 5) and self.reg[1] == 1 << 14 and self.prefs.get("ims", True):
             run_flow(self.ims_start(), lambda w, f: self.ims_failed(str(f)) if f else None)
 
@@ -949,6 +1147,7 @@ class Service:
         elif e != 0:
             raise ModemError("Core.Failed", "Switching radio: error %s" % e)
         self.bus.set(MODEM, "Modem", PowerState=3 if on else 2)
+        self.cb_channels, self.cb_pause = None, 0
         if not on:
             self.reg = (0, 0)
             self.ims_state = "off"
