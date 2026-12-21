@@ -22,17 +22,19 @@ install:
 	$(I755) src/oriole-callaudio $(DESTDIR)$(PROGDIR)/oriole-callaudio
 	$(I755) src/oriole-ear       $(DESTDIR)$(PROGDIR)/oriole-ear
 	$(I755) src/oriole-headset   $(DESTDIR)$(PROGDIR)/oriole-headset
-	for f in call_audio.py ims.py sit.py sms.py esim.py cpctl.py at.py logdw.py; do \
+	$(I755) src/oriole-cell-alert $(DESTDIR)$(PROGDIR)/oriole-cell-alert
+	for f in call_audio.py cbm.py ims.py sit.py sms.py esim.py cpctl.py at.py logdw.py; do \
 		$(I644) src/$$f $(DESTDIR)$(PROGDIR)/$$f || exit 1; done
 	# system units, enabled through multi-user.target.wants
 	mkdir -p $(DESTDIR)$(UNITDIR)/multi-user.target.wants $(DESTDIR)$(SYSCONFDIR)/systemd/system
 	for u in oriole-modem-firmware.service oriole-modem.service oriole-call-audio.service oriole-headset.service; do \
 		$(I644) systemd/$$u $(DESTDIR)$(UNITDIR)/$$u || exit 1; \
 		ln -sf ../$$u $(DESTDIR)$(UNITDIR)/multi-user.target.wants/$$u || exit 1; done
-	# user unit (screen off at the ear), enabled for graphical sessions
-	$(I644) systemd/oriole-ear.service $(DESTDIR)$(USERUNITDIR)/oriole-ear.service
+	# user units (screen off at the ear, warning messages), enabled for graphical sessions
 	mkdir -p $(DESTDIR)$(USERUNITDIR)/graphical-session.target.wants
-	ln -sf ../oriole-ear.service $(DESTDIR)$(USERUNITDIR)/graphical-session.target.wants/oriole-ear.service
+	for u in oriole-ear.service oriole-cell-alert.service; do \
+		$(I644) systemd/$$u $(DESTDIR)$(USERUNITDIR)/$$u || exit 1; \
+		ln -sf ../$$u $(DESTDIR)$(USERUNITDIR)/graphical-session.target.wants/$$u || exit 1; done
 	# D-Bus
 	$(I644) systemd/org.oriole.Call.conf $(DESTDIR)$(DBUSDIR)/system.d/org.oriole.Call.conf
 	$(I644) systemd/org.mobian_project.CallAudio.service $(DESTDIR)$(DBUSDIR)/services/org.mobian_project.CallAudio.service
@@ -45,11 +47,14 @@ install:
 
 check:
 	for f in src/modem-env tools/build-env.sh tools/build-libprop.sh tools/assemble-android-root.sh; do sh -n $$f || exit 1; done
-	for f in src/*.py src/oriole-modem src/oriole-callaudio src/oriole-ear src/oriole-headset tools/probes/*.py tests/*.py; do \
+	for f in src/*.py src/oriole-modem src/oriole-callaudio src/oriole-ear src/oriole-headset src/oriole-cell-alert tools/probes/*.py tests/*.py; do \
 		python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' $$f || exit 1; done
 	python3 -B src/sms.py test
+	python3 -B src/cbm.py test
 	python3 -B -W ignore::DeprecationWarning tests/test_state_fallback.py
 	python3 -B tests/test_call_watch.py
 	python3 -B -W ignore::DeprecationWarning tests/test_oriole_ear.py
 	python3 -B -W ignore::DeprecationWarning tests/test_oriole_headset.py
+	python3 -B -W ignore::DeprecationWarning tests/test_oriole_cell_alert.py
 	dbus-run-session -- python3 -B -W ignore::DeprecationWarning tests/test_oriole_modem.py
+	dbus-run-session -- python3 -B -W ignore::DeprecationWarning tests/test_cell_broadcast.py

@@ -1,7 +1,7 @@
 # oriole-modem
 
 Telephony services for the Google Pixel 6 (`google-oriole`) running Nura (formerly postmarketOS): modem start, mobile data,
-SMS, calls, eSIM, calls over a Bluetooth headset and screen off at the ear.
+SMS, warning messages (cell broadcast), calls, eSIM, calls over a Bluetooth headset and screen off at the ear.
 
 Part of the unofficial [Pixel 6 port of Nura (formerly postmarketOS)](https://github.com/Rocho-EL-Locho/pixel6-nura-postmarketos-unofficial). Issues go to the main project.
 
@@ -37,6 +37,15 @@ other devices. The paths in the unit files assume `PREFIX=/usr`.
 - **SMS** (`src/sms.py`): messages are saved to disk before they are acknowledged to the network, multipart messages are
   assembled, delivery reports and silent messages are handled, and the messages appear in the phone's messaging app. Deleted
   messages are kept in an archive for 30 days.
+- **Warning messages** (cell broadcast, DE-Alert; `src/cbm.py`, `src/oriole-modem`, `src/oriole-cell-alert`), **tested only against a
+  simulated modem so far**: the service sets the channels of Android's configuration for Germany (elsewhere Android's default
+  table, abroad both), puts pages together, drops repetitions for 24 hours and offers the messages as
+  `org.freedesktop.ModemManager1.Modem.CellBroadcast`. A program can add channels there, but not remove any.
+  `oriole-cell-alert.service` (user service for Plasma Mobile; Phosh has its own display) shows them as a notification that stays,
+  with the attention signal, vibration and the screen on. As on Android the highest level cannot be switched off and sounds even
+  if the phone is muted or in do not disturb, for up to five minutes; OK, closing the notification or a volume key ends it.
+  Not included: checking the warning area some messages name (they are always shown), reading the text aloud, reception without a
+  SIM, Android's tables for other countries.
 - **Calls** (`src/ims.py`): VoLTE over IMS. The modem speaks SIP and RTP itself, the service sets up the IMS data connection and
   addresses and follows the registration and the calls. `ims.py` builds on the work of
   [TheNoswad/pixel6-mainline-nura](https://github.com/TheNoswad/pixel6-mainline-nura) (GPL-3.0-or-later).
@@ -77,7 +86,8 @@ Under `/var/lib/modem` (root only, `ReadWritePaths` of the service):
 
 | Path | Contents |
 |---|---|
-| `service.json` | settings of the network service: `enabled` (radio), `modes` (allowed network types), `apn` (last working access point per network), `ims` (set to `false` to switch calls off) |
+| `service.json` | settings of the network service: `enabled` (radio), `modes` (allowed network types), `apn` (last working access point per network), `ims` (set to `false` to switch calls off), `cell_broadcast` (which warnings, see below) |
+| `cbm.json` | warning messages of the last 24 hours, to recognize repetitions |
 | `sms/` | SMS as received (`sms-*.bin`), until an app deletes them |
 | `sms/archive/` | deleted SMS, removed after 30 days |
 | `efs.img`, `efs_backup.img`, `modem_userdata.img`, `modem_a.img`, `persist.img` | working copies for the modem programs, recreated before every start |
@@ -94,6 +104,10 @@ the new name does not exist, but **never written, moved or removed** by this sof
   `pcie_gs101.modem=0` switches the PCIe channel of the modem off completely.
 - SMS back from the archive: copy the files from `/var/lib/modem/sms/archive` back into `/var/lib/modem/sms`.
 - Calls off: `"ims": false` in `/var/lib/modem/service.json`.
+- Warning messages: `"cell_broadcast": {"severe": false}` in `/var/lib/modem/service.json` and a restart of `oriole-modem`. Android's
+  defaults are on for `extreme`, `severe`, `public-safety`, `amber` and off for `test`, `exercise`, `operator`, `monthly-test`,
+  `etws-test`. The highest level stays on. Display and tone off altogether: `systemctl --user mask --now oriole-cell-alert`.
+  Louder: `ORIOLE_ALERT_LOUD=extreme,severe` in the environment of `oriole-cell-alert` lets these levels sound like the highest one.
 - Audio in calls off: `systemctl disable --now oriole-call-audio`.
 - Calls over Bluetooth off: `systemctl disable --now oriole-headset`.
 - Screen off at the ear: `systemctl --user mask --now oriole-ear`.
@@ -113,10 +127,10 @@ make install DESTDIR=/path/to/package-root
 
 | Source | Installed as |
 |---|---|
-| `src/oriole-modem`, `src/modem-env`, `src/oriole-callaudio`, `src/oriole-ear`, `src/oriole-headset` | `/usr/lib/oriole-modem/` |
-| `src/*.py` (`call_audio`, `ims`, `sit`, `sms`, `esim`, `cpctl`, `at`, `logdw`) | `/usr/lib/oriole-modem/` |
+| `src/oriole-modem`, `src/modem-env`, `src/oriole-callaudio`, `src/oriole-ear`, `src/oriole-headset`, `src/oriole-cell-alert` | `/usr/lib/oriole-modem/` |
+| `src/*.py` (`call_audio`, `cbm`, `ims`, `sit`, `sms`, `esim`, `cpctl`, `at`, `logdw`) | `/usr/lib/oriole-modem/` |
 | `systemd/oriole-modem-firmware.service`, `oriole-modem.service`, `oriole-call-audio.service`, `oriole-headset.service` | `/usr/lib/systemd/system/` (enabled through `multi-user.target.wants`) |
-| `systemd/oriole-ear.service` | `/usr/lib/systemd/user/` (enabled through `graphical-session.target.wants`) |
+| `systemd/oriole-ear.service`, `oriole-cell-alert.service` | `/usr/lib/systemd/user/` (enabled through `graphical-session.target.wants`) |
 | `systemd/org.oriole.Call.conf` | `/usr/share/dbus-1/system.d/` |
 | `systemd/org.mobian_project.CallAudio.service` | `/usr/share/dbus-1/services/` (replaces the one of `callaudiod`) |
 | (symlink) | `/etc/systemd/system/ModemManager.service` -> `/dev/null` |
@@ -126,7 +140,13 @@ make install DESTDIR=/path/to/package-root
 
 Runtime dependencies: `python3`, `py3-gobject3`, `modemmanager` (its D-Bus rules, polkit actions and interface XML are used; the
 service is masked), `mobile-broadband-provider-info`, `iproute2`, `nftables`, `setpriv`, `lpac`, `alsa-utils`, `callaudiod`,
-`py3-evdev`, `oriole-audio`.
+`py3-evdev`, `pulseaudio-utils` (`pactl`, `pacat` for warning messages), `oriole-audio`.
+
+## Testing without a warning
+
+`python3 /usr/lib/oriole-modem/oriole-cell-alert demo 4370` (in the session of the user) shows a test message of the highest level with
+tone and vibration on this phone only; 4372, 4378 and 4396 are the other levels. Real ones come on the nationwide warning day; for
+the test channel of the networks set `"cell_broadcast": {"test": true}`.
 
 ## Pitfalls
 
@@ -147,7 +167,9 @@ service is masked), `mobile-broadband-provider-info`, `iproute2`, `nftables`, `s
 | `org.oriole.Call` (`/org/oriole/Call`): methods `Speaker`, `Mute`, `State`, `Output`; signals `Output`, `Changed`, `Volume`, `RingingSilenced` | `oriole-callaudio`, `oriole-ear` |
 | `org.oriole.Headset` (`/org/oriole/Headset`): methods `Audio`, `Volume`, `State`; signals `Connected`, `AudioLost`, `AudioRequested`, `Volume` | `oriole-call-audio` |
 
-The modem service uses the unchanged names of ModemManager (`org.freedesktop.ModemManager1`).
+The modem service uses the unchanged names of ModemManager (`org.freedesktop.ModemManager1`). Its warning messages carry a second
+interface, `org.oriole.CellBroadcast.Message`, with the properties `Id`, `Time`, `Language`, `Country`, `Level` and `Warning`
+(ETWS type, otherwise -1); an empty `Level` means that only another program asked for the channel.
 
 ## Documentation
 
@@ -160,6 +182,7 @@ German, in the main project:
 - [Comparison with pixel6-mainline-nura](https://github.com/Rocho-EL-Locho/pixel6-nura-postmarketos-unofficial/blob/main/docs/telefonie/2026-12-16-vergleich-pixel6-mainline-nura.md)
 - [Call volume](https://github.com/Rocho-EL-Locho/pixel6-nura-postmarketos-unofficial/blob/main/docs/telefonie/2026-12-17-gespraechslautstaerke.md)
 - [Push messages over mobile data in sleep](https://github.com/Rocho-EL-Locho/pixel6-nura-postmarketos-unofficial/blob/main/docs/telefonie/2026-12-17-push-mobilfunk.md)
+- [Warning messages](https://github.com/Rocho-EL-Locho/pixel6-nura-postmarketos-unofficial/blob/main/docs/telefonie/2026-12-22-warnmeldungen.md)
 - [Calls over Bluetooth](https://github.com/Rocho-EL-Locho/pixel6-nura-postmarketos-unofficial/blob/main/docs/bt/2026-12-17-telefonieren-bluetooth.md)
 
 ## License

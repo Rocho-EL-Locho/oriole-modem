@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.0 (unreleased)
+
+- Warning messages (cell broadcast, DE-Alert). **Only tested against a simulated modem.** The service sets the channels like Android
+  (SIT 0x0106 and 0x0107, read back with 0x0105) after the radio was switched on and when the country changes, decodes the
+  messages (SIT 0x0110: 2G pages, 3G/4G format, GSM alphabet and UCS-2, ETWS, warning area), drops repetitions for 24 hours and
+  offers them as `Modem.CellBroadcast` and `Cbm` of ModemManager. New setting `cell_broadcast` in `service.json`, new file `cbm.json`.
+- `oriole-cell-alert` (user service, Plasma Mobile): notification, attention signal, vibration and screen on, by Android's rules for
+  each level. New dependency `pulseaudio-utils`. `oriole-cell-alert demo` shows a test message on this phone.
+- The service reports version 1.25.95 of the ModemManager interface instead of 1.24.0: `cellbroadcastd` calls 1.24 unsupported
+  because that version cannot set channels; this service can.
+
 ## 1.1.0 (2026-12-20)
 
 - After every data call the service sets the fast dormancy timers (SIT 0x0605), like Android's RIL does at the end of

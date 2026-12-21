@@ -1,0 +1,502 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""oriole-cell-alert: shows warning messages (cell broadcast) with tone and vibration (Plasma Mobile; Phosh can do that itself).
+
+The messages come from oriole-modem over the interface of ModemManager. What is shown and how it sounds follows Android's
+CellBroadcastReceiver (cbm.style): the highest level sounds even if the phone is muted or in do not disturb, at full volume and for
+up to five minutes; the others only if the phone may make a sound. The tone is the attention signal of warning messages, 853 and
+960 Hz at the same time. It ends with OK, by closing the notification or with a volume key.
+
+  oriole-cell-alert                       service of the session
+  oriole-cell-alert demo [CHANNEL]        shows a test message on this phone only, for example 4370 (highest level), 4372, 4396
+
+ORIOLE_ALERT_LOUD="extreme,severe": these levels also sound like the highest one. Texts never appear in the log.
+"""
+import array
+import contextlib
+import html
+import importlib.machinery
+import importlib.util
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import cbm  # noqa: E402
+from gi.repository import Gio, GLib, GLibUnix  # noqa: E402
+
+MM = "org.freedesktop.ModemManager1"
+ROOT = "/org/freedesktop/ModemManager1"
+MODEM = ROOT + "/Modem/0"
+BROADCAST = MM + ".Modem.CellBroadcast"
+PROPERTIES = "org.freedesktop.DBus.Properties"
+NOTES, NOTES_PATH = "org.freedesktop.Notifications", "/org/freedesktop/Notifications"
+SAVER, SAVER_PATH = "org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver"
+CALL, CALL_PATH = "org.oriole.Call", "/org/oriole/Call"
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "oriole-modem", "cell-alerts.json")
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+PANEL = os.environ.get("ORIOLE_ALERT_PANEL", "/sys/class/drm")
+RATE, FULL = 48000, 65536           # samples per second; 100 % of PulseAudio
+IN_CALL = FULL // 8                 # Android: 0.125 while a call is running
+AUDIBLE = FULL * 6 // 10            # at least this loud if the phone is not muted; Plasma has no volume of its own for alarms
+SCREEN_ON = 60                      # s
+
+
+def log(*t):
+    print(*t, flush=True)
+
+
+def language():
+    for name in ("LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"):
+        v = os.environ.get(name, "")
+        if v and not v.startswith(("C.", "POSIX")) and v != "C":
+            return v[:2].lower()
+    return "en"
+
+
+# ---- Tone ----
+
+def alarm():
+    """the attention signal: 2 s, 1 s, 1 s with pauses of half a second, twice (10.5 s)"""
+    second = array.array("h", (round(14700 * (math.sin(2 * math.pi * 853 * i / RATE) + math.sin(2 * math.pi * 960 * i / RATE)))
+                               for i in range(RATE))).tobytes()       # whole periods: fits onto itself
+    pause = bytes(RATE)             # half a second of 16 bit
+    return (second * 2 + pause + second + pause + second + pause) * 2
+
+
+def chime():
+    """for plain information: two short notes like an ordinary notification"""
+    out = array.array("h")
+    for f, seconds in ((880, 0.18), (1175, 0.45)):
+        n = int(RATE * seconds)
+        out.extend(round(16000 * math.sin(2 * math.pi * f * i / RATE) * min(1, i / 240) * (1 - i / n) ** 2) for i in range(n))
+    return out.tobytes()
+
+
+def run(*a):
+    return subprocess.run(a, capture_output=True, text=True, timeout=5, env=dict(os.environ, LC_ALL="C"))
+
+
+class Sound:
+    """PulseAudio: the tone on every real output, because the default one may be a headset in another room"""
+
+    def __init__(self):
+        self.before, self.players, self.timer, self.on = {}, [], None, False
+        self.ended = self.touched = lambda: None
+
+    def sinks(self):
+        """name -> (muted, volumes of the channels)"""
+        try:
+            r = json.loads(run("pactl", "-f", "json", "list", "sinks").stdout or "[]")
+            all_ = {s["name"]: (bool(s["mute"]), [v["value"] for v in s["volume"].values()], "HARDWARE" in s.get("flags", [])) for s in r}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as e:
+            log("Sound: %r" % e)
+            return {}
+        real = {n: x for n, x in all_.items() if x[2]} or all_
+        return {n: x[:2] for n, x in real.items()}
+
+    @staticmethod
+    def muted(sinks):
+        return bool(sinks) and all(mute or not any(volumes) for mute, volumes in sinks.values())
+
+    def start(self, info, override, seconds, call):
+        """seconds: repeat for that long, 0 = once"""
+        self.stop()
+        sinks = self.sinks()
+        self.on, self.wanted, self.fails = True, {}, 0
+        self.until = time.monotonic() + seconds
+        path = os.path.join(RUNTIME, "oriole-alert-%s.raw" % ("info" if info else "alarm"))
+        if not os.path.exists(path):
+            with open(path + ".new", "wb") as f:
+                f.write(chime() if info else alarm())
+            os.rename(path + ".new", path)
+        if not info:
+            self.before = sinks
+            for n, (mute, volumes) in sinks.items():
+                self.wanted[n] = [FULL if override else max(v, AUDIBLE) for v in volumes]
+                self.set(n, False, self.wanted[n])
+            self.timer = GLib.timeout_add(1000, self.watch)
+        self.command = [["pacat", "--playback", "--raw", "--format=s16le", "--rate=%d" % RATE, "--channels=1", "--client-name=Warning",
+                         "--property=media.role=alarm", "--volume=%d" % (IN_CALL if call else FULL)] +
+                        (["--device=" + n] if n else []) + [path] for n in (sinks or [None])]
+        self.play()
+
+    def set(self, name, mute, volumes):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            run("pactl", "set-sink-volume", name, *map(str, volumes))
+            run("pactl", "set-sink-mute", name, "1" if mute else "0")
+
+    def play(self):
+        self.players, self.heard = [], False
+        for c in self.command:
+            try:
+                p = Gio.Subprocess.new(c, Gio.SubprocessFlags.STDERR_SILENCE)
+            except GLib.Error as e:
+                log("Sound:", e.message)
+                continue
+            self.players.append(p)
+            p.wait_async(None, self.over)
+        if not self.players:
+            self.finish()
+
+    def over(self, p, res):
+        if p not in self.players:
+            return                  # stopped by us
+        self.players.remove(p)
+        self.heard |= p.get_if_exited() and p.get_exit_status() == 0
+        if self.players or not self.on:
+            return
+        if not self.heard:          # PulseAudio is not there yet, or the output disappeared
+            self.fails += 1
+            if self.fails > 10:
+                log("Sound: no tone possible")
+                self.finish()
+            else:
+                self.again = GLib.timeout_add(1000, self.retry)
+        elif time.monotonic() < self.until:
+            self.play()
+        else:
+            self.finish()
+
+    again = None
+
+    def retry(self):
+        self.again = None
+        self.command = [[a for a in c if not a.startswith("--device=")] for c in self.command[:1]]
+        self.play()
+        return False
+
+    def watch(self):
+        """a volume key during the alarm: like on Android it silences it"""
+        now = self.sinks()          # some outputs round the volume a little, a key changes it by 5 %
+        if any(n in now and (now[n][0] or any(abs(a - b) > FULL // 30 for a, b in zip(now[n][1], v))) for n, v in self.wanted.items()):
+            self.timer = None
+            log("Alarm silenced with a volume key")
+            self.touched()
+            self.stop()
+            return False
+        return True
+
+    def finish(self):
+        self.stop()
+        self.ended()
+
+    def stop(self):
+        self.on = False
+        for name in ("timer", "again"):
+            if getattr(self, name):
+                GLib.source_remove(getattr(self, name))
+                setattr(self, name, None)
+        players, self.players = self.players, []
+        for p in players:
+            p.force_exit()
+        before, self.before = self.before, {}
+        for n, (mute, volumes) in before.items():
+            self.set(n, mute, volumes)
+
+
+class Vibration:
+    """force feedback device of the phone (udev gives it to the user of the session)"""
+
+    def __init__(self):
+        self.device, self.effects, self.timer = None, {}, None
+
+    def open(self):
+        from evdev import InputDevice, ecodes, list_devices
+        for path in list_devices():
+            d = InputDevice(path)
+            if ecodes.FF_RUMBLE in d.capabilities().get(ecodes.EV_FF, ()):
+                return d
+            d.close()
+        raise OSError("no device")
+
+    def buzz(self, ms):
+        from evdev import ecodes, ff
+        if ms not in self.effects:
+            self.effects[ms] = self.device.upload_effect(ff.Effect(
+                ecodes.FF_RUMBLE, -1, 0, ff.Trigger(0, 0), ff.Replay(ms, 0),
+                ff.EffectType(ff_rumble_effect=ff.Rumble(strong_magnitude=0xFFFF, weak_magnitude=0xFFFF))))
+        self.device.write(ecodes.EV_FF, self.effects[ms], 1)
+
+    def start(self, pattern, seconds):
+        self.stop()
+        try:
+            self.device = self.open()
+        except (OSError, ImportError) as e:
+            log("Vibration:", e)
+            return
+        self.pattern, self.until = list(pattern) + [0] * (len(pattern) % 2), time.monotonic() + seconds
+        self.step(0)
+
+    def step(self, i):
+        """pause and vibration in turn"""
+        if i >= len(self.pattern):
+            if time.monotonic() >= self.until:
+                self.timer = None
+                self.stop()
+                return False
+            i = 0
+        pause, on = self.pattern[i:i + 2]
+
+        def vibrate():
+            if on:
+                try:
+                    self.buzz(on)
+                except OSError as e:
+                    log("Vibration:", e)
+                    self.timer = None
+                    self.stop()
+                    return False
+            self.timer = GLib.timeout_add(on, self.step, i + 2)
+            return False
+        self.timer = GLib.timeout_add(pause, vibrate)
+        return False
+
+    def stop(self):
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = None
+        if self.device:
+            self.device.close()         # the kernel stops and removes its effects
+        self.device, self.effects = None, {}
+
+
+# ---- Alerts ----
+
+class Alerts:
+    def __init__(self, system, session, sound=None, vibration=None):
+        self.system, self.session = system, session
+        self.sound, self.vibration = sound or Sound(), vibration or Vibration()
+        self.sound.ended = self.sound_ended
+        self.sound.touched = self.vibration.stop
+        self.shown = self.load()        # id -> time
+        self.notes = {}                 # number of the notification -> id
+        self.sounding = None            # (id, highest level) of the alert that sounds
+        self.lock = self.cookie = self.screen_timer = None
+        self.loud = {x.strip() for x in os.environ.get("ORIOLE_ALERT_LOUD", "").split(",")}
+        session.signal_subscribe(NOTES, NOTES, "ActionInvoked", NOTES_PATH, None, 0, lambda c, s, p, i, n, a: self.acknowledge(a.unpack()[0], True))
+        session.signal_subscribe(NOTES, NOTES, "NotificationClosed", NOTES_PATH, None, 0, lambda c, s, p, i, n, a: self.acknowledge(a.unpack()[0]))
+
+    def follow(self):
+        self.system.signal_subscribe(MM, BROADCAST, "Added", None, None, 0, lambda *_: self.refresh())
+        self.system.signal_subscribe(MM, "org.freedesktop.DBus.ObjectManager", "InterfacesAdded", None, None, 0, lambda *_: self.refresh())
+        Gio.bus_watch_name_on_connection(self.system, MM, 0, lambda *_: self.refresh(), None)
+
+    # --- which ones were shown
+    @staticmethod
+    def load():
+        try:
+            with open(STATE) as f:
+                return {str(k): float(v) for k, v in json.load(f).items()}
+        except (OSError, ValueError, TypeError, AttributeError):
+            return {}
+
+    def save(self):
+        now = time.time()
+        self.shown = {k: t for k, t in self.shown.items() if abs(now - t) < 2 * cbm.DAY}
+        try:
+            os.makedirs(os.path.dirname(STATE), 0o700, exist_ok=True)
+            with open(STATE + ".new", "w") as f:
+                json.dump(self.shown, f)
+            os.rename(STATE + ".new", STATE)
+        except OSError as e:
+            log("List of shown messages:", e)
+
+    # --- messages
+    def call(self, bus, name, path, iface, method, args=None, out=None, quiet=False):
+        """-> tuple or None"""
+        try:
+            return bus.call_sync(name, path, iface, method, args, GLib.VariantType(out) if out else None, 0, 3000, None).unpack()
+        except GLib.Error as e:
+            if not quiet:
+                log("%s: %s" % (method, e.message))
+            return None
+
+    def properties(self, path, iface):
+        r = self.call(self.system, MM, path, PROPERTIES, "GetAll", GLib.Variant("(s)", (iface,)), "(a{sv})", quiet=True)
+        return r[0] if r else {}
+
+    def refresh(self):
+        for path in self.properties(MODEM, BROADCAST).get("CellBroadcasts", ()):
+            m = self.properties(path, cbm.INTERFACE)
+            if m and m["Id"] not in self.shown:
+                m.update(self.properties(path, MM + ".Cbm"))
+                if "Text" in m:
+                    self.show(m)
+
+    def show(self, m):
+        style = cbm.style(m["Country"], m["Channel"], m["Warning"]) if m["Level"] else None
+        reason = None
+        if not style:
+            reason = "asked for by another program"
+        elif style.other_language and m["Language"] and m["Language"] != language():
+            reason = "copy in another language"
+        self.shown[m["Id"]] = time.time()
+        self.save()
+        if reason:
+            log("Channel %d not shown: %s" % (m["Channel"], reason))
+            return
+        log("Warning message, channel %d, level %s" % (m["Channel"], style.level))
+        self.stay_awake()
+        self.notify(m, style)
+        self.sounds(m["Id"], style)
+        self.light()
+
+    def notify(self, m, style, tries=10):
+        german = language() == "de"
+        title = style.title["de" if german else "en"]
+        # an ETWS message without a text of its own has its title there
+        text = m["Text"] if m["Text"] != style.title["en"] else title
+        text = re.sub(r"https?://[^\s<>\"]+[^\s<>\".,;:!?)]", lambda x: '<a href="%s">%s</a>' % (x[0], x[0]), html.escape(text, quote=False))
+        if time.time() - m["Time"] > 120:
+            text = time.strftime("Empfangen %d.%m. %H:%M" if german else "Received %d.%m. %H:%M", time.localtime(m["Time"])) + "\n" + text
+        hints = {"urgency": GLib.Variant("y", 2), "suppress-sound": GLib.Variant("b", True), "resident": GLib.Variant("b", True),
+                 "category": GLib.Variant("s", "x-oriole.cell-broadcast"), "x-kde-display-appname": GLib.Variant("s", "Cell Broadcast")}
+        r = self.call(self.session, NOTES, NOTES_PATH, NOTES, "Notify", GLib.Variant(
+            "(susssasa{sv}i)", ("Cell Broadcast", 0, "dialog-warning", title, text, ["ok", "OK"], hints, 0)), "(u)")
+        if r:
+            self.notes[r[0]] = m["Id"]
+        elif tries:                     # the shell is still starting
+            GLib.timeout_add(2000, lambda: (self.notify(m, style, tries - 1), False)[1])
+
+    def sounds(self, key, style):
+        """rules of Android's CellBroadcastAlertAudio. Plasma has no "vibrate only": muted counts as that, do not disturb as silent"""
+        loud = style.override or style.level in self.loud
+        allowed = not self.do_not_disturb()
+        audible = loud or (allowed and not self.sound.muted(self.sound.sinks()))
+        if self.sounding and self.sounding[1] and not loud:
+            return                      # the highest level goes on
+        self.quiet()
+        if not (loud or allowed):
+            return
+        self.sounding = (key, loud)
+        self.vibration.start(style.vibration, style.seconds)
+        if audible:
+            self.sound.start(style.info and not loud, loud, style.seconds, self.in_call())
+        else:                           # the vibration ends by itself
+            self.sounding = None
+
+    def sound_ended(self):
+        self.sounding = None
+
+    def quiet(self):
+        self.sound.stop()
+        self.vibration.stop()
+        self.sounding = None
+
+    def acknowledge(self, number, close=False):
+        key = self.notes.pop(number, None)
+        if key is None:
+            return
+        if close:
+            self.call(self.session, NOTES, NOTES_PATH, NOTES, "CloseNotification", GLib.Variant("(u)", (number,)))
+        if not self.sounding or self.sounding[0] == key:
+            self.quiet()
+        if not self.notes:
+            self.rest()
+
+    # --- the phone around it
+    def do_not_disturb(self):
+        r = self.call(self.session, NOTES, NOTES_PATH, PROPERTIES, "Get", GLib.Variant("(ss)", (NOTES, "Inhibited")), "(v)", quiet=True)
+        return bool(r and r[0])
+
+    def in_call(self):
+        r = self.call(self.system, CALL, CALL_PATH, CALL, "State", quiet=True)
+        return bool(r and r[0])
+
+    def stay_awake(self):
+        """no sleep while the alert begins"""
+        if self.screen_timer:
+            GLib.source_remove(self.screen_timer)
+        self.screen_timer = GLib.timeout_add_seconds(SCREEN_ON, self.rest)
+        if self.lock is None:
+            try:
+                r, fds = self.system.call_with_unix_fd_list_sync(
+                    "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "Inhibit",
+                    GLib.Variant("(ssss)", ("sleep", "Cell Broadcast", "Warning message", "block")), None, 0, 2000, None, None)
+                self.lock = fds.get(r.unpack()[0])
+            except GLib.Error as e:
+                log("Sleep lock:", e.message)
+
+    def light(self):
+        self.call(self.session, SAVER, SAVER_PATH, SAVER, "SimulateUserActivity")
+        if self.cookie is None:
+            r = self.call(self.session, SAVER, SAVER_PATH, SAVER, "Inhibit", GLib.Variant("(ss)", ("Cell Broadcast", "Warning message")), "(u)")
+            self.cookie = r[0] if r else None
+        GLib.timeout_add(700, self.check_light)
+
+    def check_light(self):
+        """if that was not enough: switch the screen on over KWin like oriole-ear does after a call"""
+        for connector in os.listdir(PANEL) if os.path.isdir(PANEL) else ():
+            if "-DSI-" in connector:
+                with contextlib.suppress(OSError), open(os.path.join(PANEL, connector, "dpms")) as f:
+                    if f.read().strip() != "On":
+                        self.force_light()
+        return False
+
+    def force_light(self):
+        try:
+            loader = importlib.machinery.SourceFileLoader("oriole_ear", os.path.join(os.path.dirname(os.path.realpath(__file__)), "oriole-ear"))
+            ear = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+            loader.exec_module(ear)
+            screen = ear.Screen()
+            screen.set_mode(ear.ON)
+            screen.sync(100)
+            screen.close()
+            log("Screen switched on over KWin")
+        except (OSError, KeyError) as e:
+            log("Screen:", e)
+
+    def rest(self):
+        """a minute later or after OK: screen and sleep as usual again. A tone still running keeps the phone awake"""
+        if self.screen_timer:
+            GLib.source_remove(self.screen_timer)
+            self.screen_timer = None
+        if self.cookie is not None:
+            self.call(self.session, SAVER, SAVER_PATH, SAVER, "UnInhibit", GLib.Variant("(u)", (self.cookie,)))
+            self.cookie = None
+        if self.sounding:
+            self.screen_timer = GLib.timeout_add_seconds(5, self.rest)
+        elif self.lock is not None:
+            os.close(self.lock)
+            self.lock = None
+        return False
+
+    def end(self):
+        self.quiet()
+        self.rest()
+
+
+def demo(channel):
+    table = "262" if cbm.find(channel, ["262"]) else ""
+    level = cbm.find(channel, [table])
+    if not level:
+        sys.exit("Channel %d is not one of the warning channels" % channel)
+    return {"Id": "demo-%d" % time.time(), "Time": int(time.time()), "Language": language(), "Country": table, "Level": level[1].level,
+            "Warning": channel - 0x1100 if cbm.is_etws(channel) else -1, "Channel": channel,
+            "Text": "TEST. Diese Meldung kommt nicht aus dem Netz, nur von diesem Telefon." if language() == "de" else
+                    "TEST. This message does not come from the network, only from this phone."}
+
+
+def main(argv):
+    os.umask(0o077)
+    loop = GLib.MainLoop()
+    alerts = Alerts(Gio.bus_get_sync(Gio.BusType.SYSTEM), Gio.bus_get_sync(Gio.BusType.SESSION))
+    for s in (signal.SIGTERM, signal.SIGINT):
+        GLibUnix.signal_add(GLib.PRIORITY_HIGH, s, loop.quit)
+    if argv[:1] == ["demo"]:
+        alerts.show(demo(int(argv[1]) if len(argv) > 1 else 4370))
+        GLib.timeout_add(500, lambda: bool(alerts.notes or alerts.sounding) or loop.quit())
+    else:
+        alerts.follow()
+    loop.run()
+    alerts.end()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

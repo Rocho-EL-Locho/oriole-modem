@@ -1,0 +1,14 @@
+[Unit]
+Description=Pixel 6: warning messages (cell broadcast) with tone and vibration (Plasma Mobile)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+# Phosh shows them itself (cellbroadcastd), Plasma Mobile does not
+ExecCondition=/bin/sh -c 'case "$XDG_CURRENT_DESKTOP" in *KDE*) exit 0;; esac; exit 1'
+ExecStart=/usr/bin/python3 /usr/lib/oriole-modem/oriole-cell-alert
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
