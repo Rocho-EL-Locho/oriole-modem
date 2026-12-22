@@ -36,3 +36,7 @@ environment under `/var/lib/modem/android` and the one-time templates of the par
 between headset, speaker and earpiece), `headset-probe.py` (audio to the headset without a call), `ear-probe.py` (the proximity
 logic of `oriole-ear` without a call), `volume-probe.py` (voice module and volume keys). Each stops `oriole-call-audio`, pretends a
 call and starts the service again. Do not use them during a call.
+
+`call-watch.py` is the exception: it only listens, as the logged-in user, while a real call is made, and then says which of the 7
+volume steps were seen on earpiece and speaker and whether the screen went off at the ear and came back. It never dials and notes
+no phone numbers.

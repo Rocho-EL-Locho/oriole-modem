@@ -49,6 +49,7 @@ check:
 		python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' $$f || exit 1; done
 	python3 -B src/sms.py test
 	python3 -B -W ignore::DeprecationWarning tests/test_state_fallback.py
+	python3 -B tests/test_call_watch.py
 	python3 -B -W ignore::DeprecationWarning tests/test_oriole_ear.py
 	python3 -B -W ignore::DeprecationWarning tests/test_oriole_headset.py
 	dbus-run-session -- python3 -B -W ignore::DeprecationWarning tests/test_oriole_modem.py
