@@ -1007,7 +1007,7 @@ class Service:
         if any(not 0 <= first <= last <= 0xFFFF for first, last in channels):
             raise ModemError("Core.InvalidArgs", "Channel range")
         extra = cbm.merge(channels)
-        if len(cbm.wanted(cbm.CHANNELS, dict.fromkeys(cbm.SWITCHES, True), extra)) > cbm.MAX_RANGES:
+        if len(extra) > cbm.MAX_EXTRA:
             raise ModemError("Core.InvalidArgs", "too many channel ranges")
         self.cb_extra, self.cb_pause = extra, 0
         yield from self.update_channels()

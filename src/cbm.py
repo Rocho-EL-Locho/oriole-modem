@@ -14,6 +14,7 @@ matches TR DE-Alert 1.1 of the Bundesnetzagentur, tables 3 and 5.
   find(channel, countries) -> (country, Range), style(country, channel)    what kind of alert it is and how it is shown
 
 No dependencies besides sms.py; the network service and the alert program of the session both use this file."""
+import itertools
 import os
 import struct
 import sys
@@ -24,6 +25,7 @@ import sms  # noqa: E402
 
 READ, CONFIG, ACTIVATION, INDICATION = 0x105, 0x106, 0x107, 0x110
 MAX_RANGES = 50
+MAX_EXTRA = 40          # ranges programs may add: our own lists have at most 10 in every combination of tables and switches
 DAY = 86400
 # D-Bus interface of our own on the message object, next to ModemManager's Cbm (which knows neither time nor language)
 INTERFACE = "org.oriole.CellBroadcast.Message"
@@ -113,8 +115,11 @@ def merge(ranges):
 
 
 def wanted(tables, switches, extra=()):
-    """extra: what programs asked for on D-Bus. It only adds: no program can switch a warning off by that."""
-    return merge([(r.first, r.last) for t in tables for r in CHANNELS[t] if enabled(r.level, switches)] + list(extra))
+    """extra: what programs asked for on D-Bus. It only adds: no program can switch a warning off by that. If the modem could
+    not take the whole list, the extra ones are left out, never the warnings"""
+    own = [(r.first, r.last) for t in tables for r in CHANNELS[t] if enabled(r.level, switches)]
+    everything = merge(own + list(extra))
+    return everything if len(everything) <= MAX_RANGES else merge(own)
 
 
 # ---- How an alert is shown: values of Android's configuration ----
@@ -441,7 +446,10 @@ def test():
     for t, table in CHANNELS.items():
         numbers = [c for r in table for c in range(r.first, r.last + 1)]
         assert len(numbers) == len(set(numbers)) and all(style(t, c) for c in numbers), t
-        assert len(wanted([t], dict.fromkeys(SWITCHES, True))) <= MAX_RANGES
+    for tables in [[t] for t in CHANNELS] + [list(CHANNELS)]:
+        for w in itertools.product((False, True), repeat=len(SWITCHES)):
+            assert len(wanted(tables, dict(zip(SWITCHES, w)))) + MAX_EXTRA <= MAX_RANGES, (tables, w)
+    assert wanted(["262"], {}, [(2 * i, 2 * i) for i in range(60)]) == wanted(["262"], {})     # too many: only our own
     s = style("262", 4370)
     assert s.override and s.seconds == 300 and s.title == {"en": "Emergency alarm", "de": "Notfallalarm"} and not s.other_language
     assert style("262", 4383).other_language and not style("262", 4372).override and style("262", 4396).info

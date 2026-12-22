@@ -158,6 +158,10 @@ def refused(ranges):
     return False
 
 
+# 48 single channels: next to the complete tables they join up to 50 ranges, next to the German ones alone they are 63
+BYPASS = [(c, c) for c in (4371, 4373, 4375, 4377, 4380, 4382, 4384, 4387, 4389, 4392, 4394, 4398)] + [(10000 + 2 * i,) * 2 for i in range(48)]
+
+
 def check():
     signals = []
     for name in ("Added", "Deleted"):
@@ -231,6 +235,11 @@ def check():
     set_channels([])
     assert cbm.parse_config(modem.channels) == DE
     assert refused([(5, 4)]) and refused([(0, 70000)]) and refused([(i * 2, i * 2) for i in range(60)])
+    assert refused(BYPASS), "more ranges than the modem takes"
+    set_channels([(10000 + 2 * i,) * 2 for i in range(cbm.MAX_EXTRA)])       # as many as allowed: taken, with all warnings
+    assert until(lambda: len(cbm.parse_config(modem.channels)) == cbm.MAX_EXTRA + len(DE))
+    set_channels([])
+    assert until(lambda: cbm.parse_config(modem.channels) == DE)
     assert cbm.parse_config(modem.channels) == DE
     print("ok channels of programs")
 
