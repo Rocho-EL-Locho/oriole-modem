@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.0 (unreleased)
+## 1.2.0 (2026-12-22)
 
 - Warning messages (cell broadcast, DE-Alert). **No real warning was received yet**: on the phone the modem takes the channels and
   the display works with a made-up message, the decoder is only tested against a simulated modem. The service sets the channels like Android
