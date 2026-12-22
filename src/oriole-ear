@@ -47,7 +47,8 @@ class Screen:
                 self.request(4, 0, struct.pack("<II", n + 1, n))            # org_kde_kwin_dpms_manager.get
                 self.state[n + 1] = None
                 n += 2
-            self.sync(n)
+            self.free = n               # Wayland allows no gaps between the numbers of the objects
+            self.flush()
         except BaseException:
             self.s.close()
             raise
@@ -86,6 +87,10 @@ class Screen:
                     self.state[obj] = struct.unpack("<I", a)[0]
             elif obj == self.pending:                                       # wl_callback.done
                 self.pending = None
+
+    def flush(self):
+        """wait until KWin has handled everything"""
+        self.sync(self.free)
 
     def set_mode(self, mode):
         for o in self.state:

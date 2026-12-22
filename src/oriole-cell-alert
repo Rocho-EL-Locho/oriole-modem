@@ -446,7 +446,7 @@ class Alerts:
             loader.exec_module(ear)
             screen = ear.Screen()
             screen.set_mode(ear.ON)
-            screen.sync(100)
+            screen.flush()
             screen.close()
             log("Screen switched on over KWin")
         except (OSError, KeyError) as e:

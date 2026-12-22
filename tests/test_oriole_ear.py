@@ -6,10 +6,15 @@ import importlib.machinery
 import importlib.util
 import io
 import os
+import shutil
 import socket
+import struct
 import sys
+import tempfile
+import threading
 import time
 import unittest
+import unittest.mock
 
 from gi.repository import Gio, GLib
 
@@ -170,6 +175,77 @@ class Ear(unittest.TestCase):
         self.proximity(True)
         self.assertEqual(len(FakeScreen.all), 2)           # new connection
         self.assertFalse(self.bright())
+
+
+
+class FakeKWin(threading.Thread):
+    """the few requests of Wayland that Screen uses; like libwayland it refuses object numbers that leave a gap"""
+
+    def __init__(self, path):
+        super().__init__(daemon=True)
+        self.modes, self.error, self.highest, self.dpms = [], None, 1, set()
+        self.l = socket.socket(socket.AF_UNIX)
+        self.l.bind(path)
+        self.l.listen()
+
+    def event(self, obj, number, data):
+        self.c.sendall(struct.pack("<II", obj, (8 + len(data)) << 16 | number) + data)
+
+    def new(self, obj):
+        if obj > self.highest + 1:
+            self.error = "object %d after %d" % (obj, self.highest)
+            text = b"invalid arguments\0".ljust(20, b"\0")
+            self.event(1, 0, struct.pack("<III", 1, 0, 18) + text)
+            raise EOFError
+        self.highest = max(self.highest, obj)
+
+    def run(self):
+        self.c, rest = self.l.accept()[0], b""
+        try:
+            while d := self.c.recv(4096):
+                rest += d
+                while len(rest) >= 8 and len(rest) >= struct.unpack_from("<I", rest, 4)[0] >> 16:
+                    obj, h = struct.unpack_from("<II", rest)
+                    a, rest = rest[8:h >> 16], rest[h >> 16:]
+                    self.request(obj, h & 0xffff, a)
+        except (EOFError, OSError):
+            pass
+        self.c.close()
+
+    def request(self, obj, number, a):
+        if obj == 1 and number == 1:                            # get_registry
+            self.new(struct.unpack("<I", a)[0])
+            for n, name in enumerate((b"wl_output", b"org_kde_kwin_dpms_manager"), 1):
+                name += b"\0"
+                self.event(2, 0, struct.pack("<II", n, len(name)) + name.ljust((len(name) + 3) // 4 * 4, b"\0") + struct.pack("<I", 1))
+        elif obj == 1 and number == 0:                          # sync
+            self.new(struct.unpack("<I", a)[0])
+            self.event(struct.unpack("<I", a)[0], 0, struct.pack("<I", 0))
+        elif obj == 2:                                          # bind: the new number is last
+            self.new(struct.unpack_from("<I", a, len(a) - 4)[0])
+        elif obj == 4 and number == 0:                          # dpms_manager.get
+            self.new(struct.unpack_from("<I", a)[0])
+            self.dpms.add(struct.unpack_from("<I", a)[0])
+            self.event(struct.unpack_from("<I", a)[0], 1, struct.pack("<I", 3))
+        elif obj in self.dpms and number == 0:                  # dpms.set
+            self.modes.append(struct.unpack("<I", a)[0])
+
+
+class ScreenTest(unittest.TestCase):
+    def test_switch_on_and_wait(self):
+        """what oriole-cell-alert does (on the phone 2026-12-22: "invalid arguments for wl_display#1.sync")"""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        kwin = FakeKWin(d + "/wayland-7")
+        kwin.start()
+        with unittest.mock.patch.dict(os.environ, XDG_RUNTIME_DIR=d, WAYLAND_DISPLAY="wayland-7"):
+            screen = ear.Screen()
+        self.assertEqual(list(screen.state.values()), [ear.OFF])
+        screen.set_mode(ear.ON)
+        screen.flush()
+        screen.flush()
+        self.assertEqual((kwin.modes, kwin.error), ([ear.ON], None))
+        screen.close()
 
 
 if __name__ == "__main__":

@@ -37,8 +37,8 @@ other devices. The paths in the unit files assume `PREFIX=/usr`.
 - **SMS** (`src/sms.py`): messages are saved to disk before they are acknowledged to the network, multipart messages are
   assembled, delivery reports and silent messages are handled, and the messages appear in the phone's messaging app. Deleted
   messages are kept in an archive for 30 days.
-- **Warning messages** (cell broadcast, DE-Alert; `src/cbm.py`, `src/oriole-modem`, `src/oriole-cell-alert`), **tested only against a
-  simulated modem so far**: the service sets the channels of Android's configuration for Germany (elsewhere Android's default
+- **Warning messages** (cell broadcast, DE-Alert; `src/cbm.py`, `src/oriole-modem`, `src/oriole-cell-alert`), **no real warning
+  received so far** (channels and display checked on the phone, the decoder against a simulated modem): the service sets the channels of Android's configuration for Germany (elsewhere Android's default
   table, abroad both), puts pages together, drops repetitions for 24 hours and offers the messages as
   `org.freedesktop.ModemManager1.Modem.CellBroadcast`. A program can add channels there, but not remove any.
   `oriole-cell-alert.service` (user service for Plasma Mobile; Phosh has its own display) shows them as a notification that stays,

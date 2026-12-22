@@ -2,7 +2,8 @@
 
 ## 1.2.0 (unreleased)
 
-- Warning messages (cell broadcast, DE-Alert). **Only tested against a simulated modem.** The service sets the channels like Android
+- Warning messages (cell broadcast, DE-Alert). **No real warning was received yet**: on the phone the modem takes the channels and
+  the display works with a made-up message, the decoder is only tested against a simulated modem. The service sets the channels like Android
   (SIT 0x0106 and 0x0107, read back with 0x0105) after the radio was switched on and when the country changes, decodes the
   messages (SIT 0x0110: 2G pages, 3G/4G format, GSM alphabet and UCS-2, ETWS, warning area), drops repetitions for 24 hours and
   offers them as `Modem.CellBroadcast` and `Cbm` of ModemManager. New setting `cell_broadcast` in `service.json`, new file `cbm.json`.
