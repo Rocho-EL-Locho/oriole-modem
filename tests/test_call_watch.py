@@ -41,6 +41,18 @@ class CallWatch(unittest.TestCase):
         self.assertIs(r["other side hung up at the ear, screen on again"], False)
         self.assertIs(r["no errors"], False)
 
+    def test_two_calls(self):
+        """2026-12-22: the first attempt was given up while dialing, the watch must not end with it"""
+        w = cw.Watch()
+        w.note = lambda text: None
+        first = ["Call 0: 0 -> 1", "Voice bandwidth 8000 (id 0, kind 4)", "Call 0: hangup requested", "Call 0: 1 -> 7"]
+        self.assertEqual([w.message(t) for t in first], ["start", None, None, None])
+        self.assertEqual([w.message(t) for t in ("Call 1: 0 -> 1", "Call 1: 1 -> 4", "Screen off", "Call 1: 4 -> 7", "Screen on")],
+                         ["start", None, None, "end", None])
+        r = {what: ok for what, ok, _ in w.result()}
+        self.assertTrue(r["call was connected"])
+        self.assertTrue(r["other side hung up at the ear, screen on again"])        # not the hangup of the first call
+
     def test_never_connected(self):
         self.assertIs(run("Call 0: 0 -> 3", "Call 0: 3 -> 7")["call was connected"], False)
 
