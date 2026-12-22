@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Firewall: devices behind a connection shared by NetworkManager (WiFi hotspot, USB) reach the internet over mobile data. Until
+  now `modem_guard` dropped all forwarded packets. Only sources in 10.42.0.0/16 on their own interface may go out, only replies
+  come back, and the TCP segment size follows the mobile MTU like on Android. Devices in a WiFi the phone is connected to stay
+  blocked. IPv6 of the devices stays blocked too: NetworkManager can only share a delegated prefix, and the network gives none.
+  **Not tried on the phone yet**; new test with network namespaces (`tests/test_guard_rules.py`).
+
 ## 1.2.0 (2026-12-22)
 
 - Warning messages (cell broadcast, DE-Alert). **No real warning was received yet**: on the phone the modem takes the channels and

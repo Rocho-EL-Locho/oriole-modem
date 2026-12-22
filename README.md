@@ -32,7 +32,8 @@ other devices. The paths in the unit files assume `PREFIX=/usr`.
   modem (like `libsitril`, `src/sit.py`) and offers the D-Bus interface of ModemManager (`org.freedesktop.ModemManager1`).
   ModemManager itself is masked. NetworkManager, the status bar, Chatty and GNOME Calls work against this interface.
 - **Mobile data**: LTE with IPv4 and IPv6 on `rmnet*`, an own routing table, and a firewall that closes `rmnet*` to the outside
-  (the nft table `modem_guard` is created before the interface comes up, `config/02_rmnet.nft` blocks it at boot). The
+  (the nft table `modem_guard` is created before the interface comes up, `config/02_rmnet.nft` blocks it at boot). Devices
+  behind a connection shared by NetworkManager (hotspot, USB; IPv4 only) may go out, nothing comes in to them. The
   connection stays up during sleep (`config/90-oriole-modem.conf`, needs the NetworkManager patch of the port).
 - **SMS** (`src/sms.py`): messages are saved to disk before they are acknowledged to the network, multipart messages are
   assembled, delivery reports and silent messages are handled, and the messages appear in the phone's messaging app. Deleted

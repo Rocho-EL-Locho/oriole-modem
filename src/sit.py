@@ -205,6 +205,12 @@ def apn(a):
 
 # Nothing may come in from outside over mobile data: postmarketOS's firewall knows only wwan*,
 # not rmnet*, and lets SSH through.
+# Forwarding: only devices behind a connection shared by NetworkManager (hotspot, USB; always
+# 10.42.x.0/24) may go out, and only their replies come back. Any other source stays blocked: while the
+# phone shares, it forwards, and the firewall of postmarketOS accepts everything from wlan*, so a device
+# in a foreign WiFi could otherwise use the mobile connection. The fib test ties the address to its
+# interface. The segment size follows the MTU like in Android's tetherctrl_FORWARD chain. IPv6 stays
+# closed: the network gives us one /64 without prefix delegation, NetworkManager cannot share that.
 GUARD_RULES = """table inet modem_guard
 delete table inet modem_guard
 table inet modem_guard {
@@ -217,7 +223,10 @@ table inet modem_guard {
 	}
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
+		iifname "rmnet*" ct state { established, related } accept
 		iifname "rmnet*" counter drop
+		oifname "rmnet*" tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu
+		oifname "rmnet*" iifname { "wlan*", "usb*" } ip saddr 10.42.0.0/16 fib saddr . iif oif exists accept
 		oifname "rmnet*" counter drop
 	}
 }
